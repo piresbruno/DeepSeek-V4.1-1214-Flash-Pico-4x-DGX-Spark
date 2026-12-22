@@ -1,6 +1,7 @@
 # Switchless 400G ConnectX-7 RoCEv2 Ring Configuration for 4x NVIDIA GB10 (DGX Spark / ZGX Nano)
 # Isolated under ~/ds1214/ so existing 1017 deployments stay untouched.
-# Copy to ~/ds1214/fleet.conf and replace <USER> and <NODE*_LAN_IP> with your cluster values.
+# Copy to ~/ds1214/fleet.conf and replace <USER> and <NODE*_LAN_IP> with your cluster values,
+# or generate it from an existing deployment's fleet file with scripts/prepare-shared-1214.sh.
 
 NEXT_DEV0=rocep1s0f0
 NEXT_DEV1=roceP2p1s0f0

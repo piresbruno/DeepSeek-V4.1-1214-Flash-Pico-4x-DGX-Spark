@@ -6,8 +6,8 @@
 > Live Dashboard: [openllms.bonellisystems.com](https://openllms.bonellisystems.com) · Standard: [`bonellisystems/openllms-bench`](https://github.com/bonellisystems/openllms-bench)  
 > **Checkpoint on Disk:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) — **stock checkpoint weights on disk** (`552B` MoE + `96 GiB` 4-rank NVMe Engram + native `1214` Vision + official 4-head MTP drafter, `1M` native ctx; `0` abliteration, `0` fine-tuning, `0` LoRAs, `0` `1017` artifacts).  
 > **Active Runtime Compute & Routing Precision (Benchmarked Side-by-Side Below on Same `5b4b673 / f02a091` Build):**
-> - **Speed Mode (Default in [`scripts/start-1214-w5.sh`](scripts/start-1214-w5.sh)):** Runtime MXFP4 decode (`DEC_FP4=15`, `DEC_FP4_SKIP=2`, `DEC_GATE=1`, `FP4_MSE=2`, `DEC_HADAMARD=1`, `AWQ_ALPHA=0.0`, `WIDE_FP4=0`) + prefill FP4/TMA (`PF_TMA=1`, `PF_MOE_TMA=1`, `PF_DENSE_FP4=12`, `PF_MOE_FP4=1`, `PF_ATTN32=3`, `PF_MOE_AT_BF16=1`, `PF_MOE_BF16RS=1`, `PF_IDX_PRUNE=2`, `WIDE_BF16RS=1`) + `OEA=2,24,9` (`THINK_EXACT=7`, `DSML_EXACT=1`) — `KL = 0.010925` (`2/8` exact texts, `6/8` 1st-tok, `48.54%` greedy token match, `max=0.246921`, `mean_abs_lp_diff=0.02988`), delivering **fresh Wave 5 `89.04` Frontier IQ v2 / `92.60` IQ v1 (`1,638` items, `60/60` AIME 25+26, `0` leaks, `0` truncations)**.
-> - **Pure-FP8 Exact-MoE Mode (`DEC_FP4=0, DEC_GATE=0, WIDE_FP4=0, DEC_HADAMARD=0, FP4_MSE=0, PF_DENSE_FP4=0, PF_MOE_FP4=0, PF_ATTN32=1, PF_MOE_AT_BF16=0, PF_MOE_BF16RS=0, WIDE_BF16RS=0, PF_IDX_PRUNE=0, OEA/AWQ/DEC_FP8_LAYERS omitted`):** Native FP8/BF16 target compute + exact 6/6 MoE routing (ALL 5 lossy prefill/decode shortcuts + `PF_IDX_PRUNE` disabled) — **`KL = 0.005098`** (`3/8` exact texts, `6/8` 1st-tok, `50.52%` greedy token match, `max=0.147769`, `mean_abs_lp_diff=0.0182`), `c=144` OFF MAX SLO (`2,302.5 t/s`), `c=224` OFF Peak (`2,482.4 t/s`), `c=64` `low` `T=1.0` MAX SLO (`1,050.2 t/s`), `12,561.7` `64K` / `12,599.4` `128K` pk / `11,676.3` `1M` cold prefill (`89.74s`).  
+> - **Speed Mode (main-branch default; benchmark reference):** Runtime MXFP4 decode (`DEC_FP4=15`, `DEC_FP4_SKIP=2`, `DEC_GATE=1`, `FP4_MSE=2`, `DEC_HADAMARD=1`, `AWQ_ALPHA=0.0`, `WIDE_FP4=0`) + prefill FP4/TMA (`PF_TMA=1`, `PF_MOE_TMA=1`, `PF_DENSE_FP4=12`, `PF_MOE_FP4=1`, `PF_ATTN32=3`, `PF_MOE_AT_BF16=1`, `PF_MOE_BF16RS=1`, `PF_IDX_PRUNE=2`, `WIDE_BF16RS=1`) + `OEA=2,24,9` (`THINK_EXACT=7`, `DSML_EXACT=1`) — `KL = 0.010925` (`2/8` exact texts, `6/8` 1st-tok, `48.54%` greedy token match, `max=0.246921`, `mean_abs_lp_diff=0.02988`), delivering **fresh Wave 5 `89.04` Frontier IQ v2 / `92.60` IQ v1 (`1,638` items, `60/60` AIME 25+26, `0` leaks, `0` truncations)**.
+> - **Pure-FP8 Exact-MoE Mode (default in [`scripts/start-1214-w5.sh`](scripts/start-1214-w5.sh) on `feat/long-context-pure-fp8`: `PROFILE=pure-fp8`, `MAX_CTX=819200`, `SLOTS=10`, `BIG_SLOTS=0`, `WIDE_ROWS=80`, `--slice 0`, `--session-gib 8`; override with env vars; flags: `DEC_FP4=0, DEC_GATE=0, WIDE_FP4=0, DEC_HADAMARD=0, FP4_MSE=0, PF_DENSE_FP4=0, PF_MOE_FP4=0, PF_ATTN32=1, PF_MOE_AT_BF16=0, PF_MOE_BF16RS=0, WIDE_BF16RS=0, PF_IDX_PRUNE=0, OEA/AWQ/DEC_FP8_LAYERS omitted`):** Native FP8/BF16 target compute + exact 6/6 MoE routing (ALL 5 lossy prefill/decode shortcuts + `PF_IDX_PRUNE` disabled) — **`KL = 0.005098`** (`3/8` exact texts, `6/8` 1st-tok, `50.52%` greedy token match, `max=0.147769`, `mean_abs_lp_diff=0.0182`), `c=144` OFF MAX SLO (`2,302.5 t/s`), `c=224` OFF Peak (`2,482.4 t/s`), `c=64` `low` `T=1.0` MAX SLO (`1,050.2 t/s`), `12,561.7` `64K` / `12,599.4` `128K` pk / `11,676.3` `1M` cold prefill (`89.74s`).
 > **Engine:** **Pico v2** (`ds41f-4xgx10-switchless`, bare-metal C++/CUDA `dsgb10_rank` compiled with **100% stock NVIDIA CUDA 13.0 `nvcc`**, `CUBIT_OPT_ENABLE=0`, **`0 LOCAL` across `791/791` kernels & `0` hot `STACK` across `317/317` hot kernels**, `1` non-hot `32 B` `rope_table_kernel`, `0 / 3,279` odd-`UR` `LDGSTS`, **`27` `sm_121a` TMA kernels (`2,113` `shared_bulk` ops, `0` TMA-fence hazards)**, **`52/52` occupancy register-ceiling PASS**, native Rust `dsfront` `116/116` tests with `--no-tool-schema-grammar` default, live `:8889/v1` TSI companion on spare Grace cores).  
 > **Hardware:** 4× NVIDIA GB10 cluster (`2×` DGX Spark FE + `2×` HP ZGX Nano G1n AI Station, `512 GB` unified LPDDR5X @ `1,092 GB/s`, switchless 400G ConnectX-7 RoCEv2 ring `MTU 9000`, strictly uncapped `3003 MHz` GPU / `3900 MHz` P-cores, `sparktuner v0.3` zero-clock-cap hardened, **`186.94 W` cluster mean / `329.83 W` peak** across `1,377` samples, **`FE 71.0 °C / HP 63.8 °C` mean**, `+0.00 MiB` swap delta across all 4 nodes).
 
@@ -160,7 +160,7 @@ Built across **`79a64c4..5b4b673`** (22 phases `A–V` + Bug #17/#17b fixes, `10
 
 Run from **rank 0** (`node0`) across your 4× NVIDIA GB10 (`sm_121a`) switchless ConnectX-7 ring.
 
-### 1. Clone Base Pico v2 (`fa535b1`) & Apply All 8 Incremental Patches (Wave 1A → Wave 5)
+### 1. Clone Base Pico v2 (`fa535b1`) & Apply All 9 Incremental Patches (Wave 1A → Wave 6 Metrics)
 
 ```bash
 mkdir -p ~/ds1214/{bin,engram,engram-src,logs,service,spill,weights}
@@ -177,8 +177,9 @@ for p in \
   wave2-ds1214-ratchet.patch \
   wave3-ds1214-ratchet.patch \
   wave4-ds1214-ratchet.patch \
-  wave5-ds1214-iq-speed.patch; do
-  git -C ~/ds1214/pico apply --whitespace=nowarn "$HOME/ds1214-recipe/patches/$p"
+  wave5-ds1214-iq-speed.patch \
+  wave6-dsfront-metrics.patch; do
+  git -C ~/ds1214/pico apply --ignore-whitespace --whitespace=nowarn "$HOME/ds1214-recipe/patches/$p"
 done
 ```
 
@@ -196,9 +197,38 @@ python3 ~/ds1214-recipe/scripts/check_sass_and_spills_w2.py ~/ds1214/build-w5/se
 
 cp ~/ds1214/build-w5/server/dsgb10_rank ~/ds1214/bin/dsgb10_rank
 cp ~/ds1214/pico/ds41f-4xgx10-switchless/frontend/target/release/dsfront ~/ds1214/bin/dsfront
+
+# Prometheus /metrics integration check (scripted rank-zero peer, no live engine needed)
+python3 ~/ds1214/pico/ds41f-4xgx10-switchless/frontend/tools/metrics_test.py \
+  ~/ds1214/bin/dsfront ~/ds1214/tokenizer.json
 ```
 
-### 3. Download Stock `1214` Weights, Convert, Pack Engram & Launch Wave 5
+### 3. Prepare `1214` Weights, Engram, Fleet & Launch Wave 5
+
+#### Option A — Reuse existing converted `1214` rank assets (recommended)
+
+If another 1214 deployment already has converted rank weights, Engram shards, a `tokenizer.json` and a working `fleet.conf` under `~/dsgb10` on all four boxes, reuse them read-only instead of downloading and converting again:
+
+```bash
+# Stop the sibling service first: both stacks use the same four ranks.
+FLEET_SRC=/path/to/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark/fleet.conf \
+  bash ~/ds1214-recipe/scripts/prepare-shared-1214.sh
+
+# Optional: reuse its API key for this recipe (~/.ds1214_token, mode 600)
+API_KEY_SRC=~/dsgb10-data/api-key \
+FLEET_SRC=/path/to/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark/fleet.conf \
+  bash ~/ds1214-recipe/scripts/prepare-shared-1214.sh
+```
+
+The script:
+- Creates `~/ds1214/{bin,engram,engram-src,logs,service,spill,weights}` on rank 0.
+- Symlinks rank-specific weights, Engram shards and `tokenizer.json` from `~/dsgb10` into `~/ds1214`.
+- Copies `cfmlp_1214_w1g.bin` (and optional `copy_repo_seed.bin`) to rank 0 and all three workers.
+- Generates `~/ds1214/fleet.conf` from the existing fleet file, preserving hostnames, SSH targets, ring IPs and `ENGRAM_READ_BATCH`, and copying it to ranks 1–3.
+- Prepares the same read-only links on ranks 1–3 over SSH and keeps `~/ds1214/spill` separate.
+- Supports `DRY_RUN=1`, `SKIP_REMOTE=1`, `SHARED_ROOT=...`, `DATA_ROOT=...`, `FORCE=1`.
+
+#### Option B — Download stock `1214` weights, convert and pack from scratch
 
 ```bash
 bash ~/ds1214-recipe/scripts/download_ds1214.sh ~/ds1214/hf-official
@@ -215,15 +245,68 @@ ln -sfn ~/ds1214/engram-src/engram-l1-r0of4.bin ~/ds1214/engram/engram-l1-r0of4.
 ln -sfn ~/ds1214/engram-src/engram-l14-r0of4.bin ~/ds1214/engram/engram-l14-r0of4.bin
 ln -sfn ~/ds1214/engram-src/engram_hashmap.bin ~/ds1214/engram/engram_hashmap.bin
 cp ~/ds1214-recipe/cfmlp_1214_w1g.bin ~/ds1214/cfmlp_1214_w1g.bin
-
-# Launch Wave 5 Champion (:8888/v1) + optional TSI Companion (:8889/v1 on spare Grace cores)
-bash ~/ds1214-recipe/scripts/start-1214-w5.sh start
-bash ~/ds1214-recipe/scripts/start-tsi-companion.sh start
-# Stop:
-bash ~/ds1214-recipe/scripts/stop-1214.sh
 ```
 
-Distribute `rank{1..3}.dsw`, `engram-l{1,14}-r{1..3}of4.bin`, `engram_hashmap.bin`, `cfmlp_1214_w1g.bin`, `awq_scales_1214.bin` (if generated), and `copy_repo_seed.bin` to `~/ds1214/` on ranks `1..3`, copy [`fleet.conf.example`](fleet.conf.example) to `~/ds1214/fleet.conf`, and create your API token file (`chmod 600 ~/.ds1214_token`).
+For Option B, distribute `rank{1..3}.dsw`, `engram-l{1,14}-r{1..3}of4.bin`, `engram_hashmap.bin`, `cfmlp_1214_w1g.bin`, `awq_scales_1214.bin` (if generated), and `copy_repo_seed.bin` to `~/ds1214/` on ranks `1..3`, copy [`fleet.conf.example`](fleet.conf.example) to `~/ds1214/fleet.conf`, and create `~/.ds1214_token` (`chmod 600`).
+
+#### Launch
+
+```bash
+# Launch Wave 5 Champion at DSGB10_ADDR:8888/v1 (no parameter required; see README for env overrides)
+bash ~/ds1214-recipe/start.sh
+bash ~/ds1214-recipe/scripts/start-tsi-companion.sh start
+# Prometheus metrics (TensorFold names consumed by sparkDash):
+curl -s http://127.0.0.1:8888/metrics
+# Stop:
+bash ~/ds1214-recipe/stop.sh
+```
+
+`start.sh` / `stop.sh` are root-level wrappers; `scripts/start-1214-w5.sh` also defaults to `start` when invoked without a parameter.
+
+### Compare Old Sibling vs This Recipe End-to-End
+
+`scripts/bench_compare.py` drives **Irori by default**: it stops both setups, starts one setup at a time through the Irori hub API, runs the comparison suite, and saves every log, JSON receipt, HTTP snapshot, and manifest under a fresh run directory. It discovers the old/new setups by matching each setup's `scriptStart` to the sibling/recipe `start.sh`, and talks to them through Irori's capture proxy (currently port `8082`) sequentially.
+
+```bash
+# Preview the plan without stopping/starting anything
+python3 scripts/bench_compare.py --dry-run
+
+# Full sequential comparison: old baseline, then new Pure-FP8
+python3 scripts/bench_compare.py --run-name 2026-12-22-a
+
+# Only one side (writes ~/bench-compare/<run>/old or /new)
+python3 scripts/bench_compare.py --recipe old --run-name old-only
+python3 scripts/bench_compare.py --recipe new --kl-gold ~/bench-compare/old-only/old/kl-gold.json
+
+# Benchmark an already-running setup without stopping/starting it
+python3 scripts/bench_compare.py --attach --recipe old --run-name old-running
+
+# Faster subset / optional stability pass
+python3 scripts/bench_compare.py --skip-edit --skip-prefill
+python3 scripts/bench_compare.py --include-torture
+```
+
+`--attach` requires `--recipe old` or `--recipe new`; it skips stop/start and the final stop, verifies the selected service is healthy, and leaves it untouched.
+
+Default suite:
+- `kl_parity_gate.py`: old `record`, new `compare` against old gold.
+- `bench/full_bench.py`: `ruler,structured,long_degen,thinking,logprobs` from the sibling; `context` is excluded because its `~1M` probe exceeds this recipe's `819200` context.
+- `ds41f-4xgx10-switchless/bench/bench.py --modes edit`: real read/edit/write agentic tasks (`off,max` thinking, temperature `0`), saved under `<run>/<old|new>/edit/`.
+- `prefill_sweep.py`: cold/warm prefill depths `4K..768K`.
+- Optional `--include-torture`: Phase A concurrency/stability at `c=2,5,10`.
+
+Results default to `~/bench-compare/<run-name>/` with `manifest.json` and `old/` / `new/` subdirectories.
+
+Comparison/override options:
+- `--kl-gold FILE` and `--full-ref FILE` supply old baseline artifacts for `--recipe new`.
+- `--edit-spec FILE` and `--edit-repo DIR` override the edit benchmark spec/checkout when the sibling bench's pinned commit is unavailable.
+
+Irori options:
+- `--irori-url http://10.0.10.9:3947` (or `IRORI_URL=...`) selects the hub; override it if your hub is elsewhere.
+- `--old-setup NAME|ID` and `--new-setup NAME|ID` override automatic `scriptStart` discovery.
+- `--manager direct` falls back to the repositories' `start.sh` / `stop.sh` on distinct loopback ports (`40029` / `8888`) if Irori is unavailable.
+
+The current `DeepSeek-4.1-Flash-1214-V3` Irori setup has `apiKeySet=false`; set its bearer token in Irori if Irori's own probe/benchmarks need authentication. The benchmark runner itself uses `~/.ds1214_token` / sibling key files for client requests. Both stacks share the same four ranks, so only one setup may run at a time.
 
 ---
 
@@ -234,9 +317,9 @@ Distribute `rank{1..3}.dsw`, `engram-l{1,14}-r{1..3}of4.bin`, `engram_hashmap.bi
   - Wave 4 vs Wave 5 Comparison: [`assets/ds1214-w4-vs-w5-4x-spark-4k-retina.png`](assets/ds1214-w4-vs-w5-4x-spark-4k-retina.png) · [`assets/ds1214-w4-vs-w5-4x-spark-4k-retina.html`](assets/ds1214-w4-vs-w5-4x-spark-4k-retina.html) · [`scripts/render_w4_vs_w5_4k_retina.py`](scripts/render_w4_vs_w5_4k_retina.py)
   - Archive Comparison (Qwen4-35B vs DS-V4.1-1214): [`assets/qwen4-vs-ds1214-4x-spark-4k-retina.png`](assets/qwen4-vs-ds1214-4x-spark-4k-retina.png) · [`scripts/render_qwen4_vs_ds1214_4k_retina.py`](scripts/render_qwen4_vs_ds1214_4k_retina.py)
   - Prior Wave Cards: [`assets/ds1214-4x-spark-w4-retina-card.png`](assets/ds1214-4x-spark-w4-retina-card.png) · [`assets/ds1214-4x-spark-w3-retina-card.png`](assets/ds1214-4x-spark-w3-retina-card.png) · [`assets/ds1214-4x-spark-w2-retina-card.png`](assets/ds1214-4x-spark-w2-retina-card.png) · [`assets/ds1214-4x-spark-w1g-retina-card.png`](assets/ds1214-4x-spark-w1g-retina-card.png)
-- **Wave 5 Launch, Audit & Helper Scripts:** [`scripts/start-1214-w5.sh`](scripts/start-1214-w5.sh) · [`scripts/start-tsi-companion.sh`](scripts/start-tsi-companion.sh) · [`scripts/check_sass_and_spills_w2.py`](scripts/check_sass_and_spills_w2.py) · [`scripts/train_cfmlp_w5.py`](scripts/train_cfmlp_w5.py) · [`scripts/wave5_kl_sensitivity_audit.py`](scripts/wave5_kl_sensitivity_audit.py) · [`scripts/evolve_kernels_gb10.py`](scripts/evolve_kernels_gb10.py) · [`scripts/prefill_sweep.py`](scripts/prefill_sweep.py) · [`scripts/torture_swarm_10k_w2.py`](scripts/torture_swarm_10k_w2.py) · [`scripts/stop-1214.sh`](scripts/stop-1214.sh) · [`scripts/vision-enc-1214.sh`](scripts/vision-enc-1214.sh) · [`fleet.conf.example`](fleet.conf.example)
+- **Wave 5 Launch, Audit & Helper Scripts:** [`start.sh`](start.sh) · [`stop.sh`](stop.sh) · [`scripts/start-1214-w5.sh`](scripts/start-1214-w5.sh) · [`scripts/start-tsi-companion.sh`](scripts/start-tsi-companion.sh) · [`scripts/check_sass_and_spills_w2.py`](scripts/check_sass_and_spills_w2.py) · [`scripts/train_cfmlp_w5.py`](scripts/train_cfmlp_w5.py) · [`scripts/wave5_kl_sensitivity_audit.py`](scripts/wave5_kl_sensitivity_audit.py) · [`scripts/evolve_kernels_gb10.py`](scripts/evolve_kernels_gb10.py) · [`scripts/prefill_sweep.py`](scripts/prefill_sweep.py) · [`scripts/torture_swarm_10k_w2.py`](scripts/torture_swarm_10k_w2.py) · [`scripts/stop-1214.sh`](scripts/stop-1214.sh) · [`scripts/vision-enc-1214.sh`](scripts/vision-enc-1214.sh) · [`fleet.conf.example`](fleet.conf.example)
 - **Raw Wave 5 JSON Receipts (`21` files):** [`results/wave5_ratchet/`](results/wave5_ratchet/) (`iq_tier2_base_w5.json` [100% fresh 1,638-item Full Tier-2], `iq_fast_w5.json`, `conc_off_w5_champ.json`, `conc_low_t1_w5_champ.json`, `conc_low_t0_w5_champ.json`, `decode_workloads_final.json`, `prefill_aligned_final.json`, `prefill_4k_128k_warmgpu.json`, `decode_1m_over1m_final.json`, `ruler_and_json36_final.json`, `kl_final.json`, `tool_audit_final.json`, `sass_audit_final.json`, `torture_10k_w5_final.json`, `cluster_telemetry_final.json`, `ablation_summary.json` [22 controlled probes], plus same-commit Pure-FP8 Exact-MoE receipts: `kl_pure_fp8_w5.json`, `decode_workloads_pure_fp8_w5.json`, `prefill_pure_fp8_w5.json`, `conc_off_pure_fp8_w5.json`, `conc_low_t1_pure_fp8_w5.json`)
-- **Base Patches (apply onto `fa535b1` in order):** [`patches/wave1-ds1214-pico.patch`](patches/wave1-ds1214-pico.patch) · [`patches/wave1e-ds1214-megacook.patch`](patches/wave1e-ds1214-megacook.patch) · [`patches/wave1f-ds1214-ratchet.patch`](patches/wave1f-ds1214-ratchet.patch) · [`patches/wave1g-dsfront-budget.patch`](patches/wave1g-dsfront-budget.patch) · [`patches/wave2-ds1214-ratchet.patch`](patches/wave2-ds1214-ratchet.patch) · [`patches/wave3-ds1214-ratchet.patch`](patches/wave3-ds1214-ratchet.patch) · [`patches/wave4-ds1214-ratchet.patch`](patches/wave4-ds1214-ratchet.patch) · [`patches/wave5-ds1214-iq-speed.patch`](patches/wave5-ds1214-iq-speed.patch)
+- **Base Patches (apply onto `fa535b1` in order):** [`patches/wave1-ds1214-pico.patch`](patches/wave1-ds1214-pico.patch) · [`patches/wave1e-ds1214-megacook.patch`](patches/wave1e-ds1214-megacook.patch) · [`patches/wave1f-ds1214-ratchet.patch`](patches/wave1f-ds1214-ratchet.patch) · [`patches/wave1g-dsfront-budget.patch`](patches/wave1g-dsfront-budget.patch) · [`patches/wave2-ds1214-ratchet.patch`](patches/wave2-ds1214-ratchet.patch) · [`patches/wave3-ds1214-ratchet.patch`](patches/wave3-ds1214-ratchet.patch) · [`patches/wave4-ds1214-ratchet.patch`](patches/wave4-ds1214-ratchet.patch) · [`patches/wave5-ds1214-iq-speed.patch`](patches/wave5-ds1214-iq-speed.patch) · [`patches/wave6-dsfront-metrics.patch`](patches/wave6-dsfront-metrics.patch)
 - **Wave 5 Voxel Contact Sheets (`8W` & `104W` MAX SLO `thinking=low` + Tools ON):**
   - ![8-World Wave 5 Voxel Race Contact Sheet (low + tools, 8/8 in 8m38s, 785 pk, 159K tok, 6/8 0-JS-err, 5/8 rich GL) — DeepSeek-V4.1-Flash-1214](assets/voxel-8w-ds1214-w5-low-tools-contact-sheet.png)
   - ![104-World Wave 5 MAX SLO Mega Voxel Contact Sheet (low + tools, 104/104 in 27m55s, 3,069 pk, 2.12M tok, 97/104 0-JS-err, 83/104 rich GL!) — DeepSeek-V4.1-Flash-1214](assets/voxel-104w-ds1214-w5-low-tools-contact-sheet.png)

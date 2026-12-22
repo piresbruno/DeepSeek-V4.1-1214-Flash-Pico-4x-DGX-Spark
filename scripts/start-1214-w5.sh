@@ -4,7 +4,7 @@ set -euo pipefail
 # Sanitized Wave 5 Champion Launch Script for 4x NVIDIA DGX Spark (GB10, sm_121a)
 # Verified Release: Wave 5 (dsfront 5b4b673 / engine f02a091, 100% stock CUDA 13.0 nvcc CUBIT_OPT_ENABLE=0)
 # Stock checkpoint on disk: deepseek-ai/DeepSeek-V4.1-Flash-1214 (552B MoE + 96 GiB Engram + 1214 Vision, 1M native ctx)
-# Active runtime precision & routing: MXFP4 decode (DEC_FP4=15 SKIP=2 MSE=2 H32=sh AWQ_ALPHA=0.0) + PF_DENSE_FP4=12 + PF_MOE_FP4=1 + PF_ATTN32=3 + OEA=2,24,9 (TE=7, DSML_EXACT=1)
+# Active runtime precision & routing: Pure-FP8 Exact-MoE (DEC_FP4=0, DEC_GATE=0, FP4_MSE=0, DEC_HADAMARD=0, PF_DENSE_FP4=0, PF_MOE_FP4=0, PF_ATTN32=1, PF_MOE_AT_BF16=0, PF_MOE_BF16RS=0, WIDE_BF16RS=0, PF_IDX_PRUNE=0, OEA/AWQ off)
 # Verified bans (22-probe controlled ablation): FP8X=0, ECOSPEC=0, WIDE_PINGPONG=0, OEA_CONF_EXACT=0, STRUCT_EXACT=0, FUSED_AR_MHC_WIDE=0, L2_PIN=0, CED_MIN_SKIP=0, CED_PYRAMID=0, PF_ATTN_HAD=0, --no-tool-schema-grammar
 # Copy fleet.conf.example -> ~/ds1214/fleet.conf and set DSGB10_ADDR="127.0.0.1 <rank0-lan-ip>" if exposing beyond localhost.
 
@@ -18,16 +18,47 @@ export DSGB10_FRONT_BIN="${DSGB10_FRONT_BIN:-$HOME/ds1214/bin/dsfront}"
 export MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-98}"
 export DSGB10_KEEP_GIB="${DSGB10_KEEP_GIB:-4}"
 
-export DSGB10_STORE_RAM_GIB="${DSGB10_STORE_RAM_GIB:-4}"
+export MODEL_RELEASE="${MODEL_RELEASE:-1214}"
+if [ "$MODEL_RELEASE" != "1214" ]; then
+  echo "ERROR: MODEL_RELEASE='$MODEL_RELEASE': this Wave 5 recipe only serves 1214" >&2
+  exit 2
+fi
+
+export PROFILE="${PROFILE:-pure-fp8}"
+if [ "$PROFILE" != "pure-fp8" ]; then
+  echo "ERROR: PROFILE='$PROFILE': this branch only supports pure-fp8 (Pure-FP8 Exact-MoE)" >&2
+  exit 2
+fi
+
+# Long-context Pure-FP8 agents profile: 10 homogeneous 800K slots; an 11th request queues with SLICE=0.
+export MAX_CTX="${MAX_CTX:-819200}"
+export SLOTS="${SLOTS:-10}"
+export BIG_SLOTS="${BIG_SLOTS:-0}"
+export WIDE_ROWS="${WIDE_ROWS:-80}"   # 10 sessions x (1 token + 7 batch drafts) = 80 rows
+export SLICE="${SLICE:-0}"
+export SESSION_GIB="${SESSION_GIB:-8}"
+
+export DSGB10_STORE_RAM_GIB="${DSGB10_STORE_RAM_GIB:-$SESSION_GIB}"
 export DSGB10_SESSION_MARGIN_GIB="${DSGB10_SESSION_MARGIN_GIB:-6.5}"
 export DSGB10_STORE_MIN_AVAIL_GIB="${DSGB10_STORE_MIN_AVAIL_GIB:-6.0}"
+
+# Under an Irori setup with capture proxy enabled, the proxy owns the public port
+# and injects PORT=<free loopback port> for dsfront.
+if [ -n "${PORT:-}" ]; then
+  echo "PORT=$PORT given (Irori capture proxy in front): dsfront on 127.0.0.1:$PORT"
+  export DSGB10_ADDR=127.0.0.1
+  export DSGB10_PORT="$PORT"
+fi
 
 # Reclaim Linux page cache across all 4 ranks before engine startup so Rank 0 keeps full MemFree
 # and active prefix-cache session store headroom (+0.00 MiB swap under load).
 if [ "${1:-start}" = "start" ] || [ "${1:-start}" = "restart" ]; then
   EVICT_SCRIPT="$HOME/ds1214/pico/ds41f-4xgx10-switchless/tools/evict_cache.py"
   EVICT_PATHS="~/ds1214/hf-official ~/ds1214/engram-src ~/ds1214/weights ~/ds1214/engram ~/ds1214/spill"
-  PEERS="${DSGB10_PEERS:-node1 node2 node3}"
+  if [ -z "${DSGB10_PEERS:-}" ] && [ -r "$FLEET" ]; then
+    DSGB10_PEERS="$(awk -F= '/^RANK[123]_SSH=/{printf "%s ", $2}' "$FLEET")"
+  fi
+  PEERS="${DSGB10_PEERS:-}"
   if [ -f "$EVICT_SCRIPT" ]; then
     python3 "$EVICT_SCRIPT" ~/ds1214/hf-official ~/ds1214/engram-src ~/ds1214/weights ~/ds1214/engram ~/ds1214/spill >/dev/null 2>&1 &
     for host in $PEERS; do
@@ -38,11 +69,10 @@ if [ "${1:-start}" = "start" ] || [ "${1:-start}" = "restart" ]; then
 fi
 
 export DSGB10_ENGINE_ARGS="\
---max-ctx 1048576 --slots 224 --big-slots 1 \
---setenv DSGB10_BUDGET=1 --setenv DSGB10_DRAFT1=6 --setenv DSGB10_WIDE=896 \
---setenv DSGB10_DEC_FP4=15 --setenv DSGB10_DEC_FP4_SKIP=2 --setenv DSGB10_DEC_GATE=1 --setenv DSGB10_WIDE_FP4=0 \
---setenv DSGB10_FP4_MSE=2 --setenv DSGB10_DEC_HADAMARD=1 --setenv DSGB10_FP8X=0 --setenv DSGB10_L2_PIN=0 \
---setenv DSGB10_AWQ_SCALES=$HOME/ds1214/awq_scales_1214.bin --setenv DSGB10_AWQ_ALPHA=0.0 \
+--max-ctx ${MAX_CTX} --slots ${SLOTS} --big-slots ${BIG_SLOTS} \
+--setenv DSGB10_BUDGET=1 --setenv DSGB10_DRAFT1=6 --setenv DSGB10_WIDE=${WIDE_ROWS} \
+--setenv DSGB10_DEC_FP4=0 --setenv DSGB10_DEC_GATE=0 --setenv DSGB10_WIDE_FP4=0 \
+--setenv DSGB10_FP4_MSE=0 --setenv DSGB10_DEC_HADAMARD=0 --setenv DSGB10_FP8X=0 --setenv DSGB10_L2_PIN=0 \
 --setenv DSGB10_FUSED_AR_MHC=1 --setenv DSGB10_FUSED_AR_MHC_WIDE=0 --setenv DSGB10_KV_L2_PREFETCH=1 \
 --setenv DSGB10_ECOSPEC=0 --setenv DSGB10_OEA_CONF_EXACT=0 --setenv DSGB10_STRUCT_EXACT=0 \
 --setenv DSGB10_WIDE_THRESH=0.08 --setenv DSGB10_WIDE_COST=16.0,2.50,64.0,0.55,224,0.28,0.030 \
@@ -55,10 +85,10 @@ export DSGB10_ENGINE_ARGS="\
 --setenv DSGB10_L2PF=d:d0=30,da=25,db=35,dh=25/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=60,w2=30,w3=15,w3i=30,w4=35 \
 --setenv DSGB10_PF_TUNE=hc,small,down --setenv DSGB10_PF_DP=1 --setenv DSGB10_PF_SH=1 \
 --setenv DSGB10_PF_TMA=1 --setenv DSGB10_PF_MOE_TMA=1 \
---setenv DSGB10_PF_ATTN32=3 --setenv DSGB10_PF_ATTN_HAD=0 --setenv DSGB10_PF_WOA_FP8=1 --setenv DSGB10_PF_DENSE_FP4=12 --setenv DSGB10_PF_MOE_FP4=1 \
+--setenv DSGB10_PF_ATTN32=1 --setenv DSGB10_PF_ATTN_HAD=0 --setenv DSGB10_PF_WOA_FP8=1 --setenv DSGB10_PF_DENSE_FP4=0 --setenv DSGB10_PF_MOE_FP4=0 \
 --setenv DSGB10_PF_MHC_PARTS=1 --setenv DSGB10_PF_MHC_R=16 \
---setenv DSGB10_PF_MOE_AT=10 --setenv DSGB10_PF_MOE_AT_BF16=1 --setenv DSGB10_PF_MOE_BF16RS=1 --setenv DSGB10_PF_RSB=16,8,8 \
---setenv DSGB10_PF_IDX_PRUNE=2 --setenv DSGB10_PF_AG_SPLIT=1 --setenv DSGB10_PF_AG_CHUNK=1048576 --setenv DSGB10_PF_AG_SLICES=2 --setenv DSGB10_PF_ZERO_ON_CONSUME=0 \
+--setenv DSGB10_PF_MOE_AT=10 --setenv DSGB10_PF_MOE_AT_BF16=0 --setenv DSGB10_PF_MOE_BF16RS=0 --setenv DSGB10_PF_RSB=16,8,8 \
+--setenv DSGB10_PF_IDX_PRUNE=0 --setenv DSGB10_PF_AG_SPLIT=1 --setenv DSGB10_PF_AG_CHUNK=1048576 --setenv DSGB10_PF_AG_SLICES=2 --setenv DSGB10_PF_ZERO_ON_CONSUME=0 \
 --setenv DSGB10_CED_MIN_SKIP=0 --setenv DSGB10_CED_PYRAMID=0 \
 --setenv DSGB10_ENGRAM_PREFETCH=1 --setenv DSGB10_ENGRAM_S3FIFO=1 --setenv DSGB10_ENGRAM_HOT_MIB=1536 \
 --setenv DSGB10_SPILL_PEER_RAM=1 --setenv DSGB10_SPILL_PEER_MIB=512 \
@@ -68,11 +98,11 @@ export DSGB10_ENGINE_ARGS="\
 --setenv DSGB10_THINK_EXACT=7 --setenv DSGB10_DSML_EXACT=1 --setenv DSGB10_THINK_EXACT_WIDE_MAXR=0 --setenv DSGB10_REUSE_EXACT=1 \
 --setenv DSGB10_HEADG=2 --setenv DSGB10_HEAD_GEMM=1 \
 --setenv DSGB10_WIDE_PIPE=4 --setenv DSGB10_WIDE_ATTN_PIPE=2 --setenv DSGB10_WIDE_PIPE_BLOCKS=12 \
---setenv DSGB10_WIDE_BF16RS=1 --setenv DSGB10_WIDE_WOA_FP8=1 --setenv DSGB10_WIDE_PIPE_MIN=32 --setenv DSGB10_WIDE_ATTN_PIPE_MIN=32 \
+--setenv DSGB10_WIDE_BF16RS=0 --setenv DSGB10_WIDE_WOA_FP8=1 --setenv DSGB10_WIDE_PIPE_MIN=32 --setenv DSGB10_WIDE_ATTN_PIPE_MIN=32 \
 --setenv DSGB10_GSAMPLE=1 --setenv DSGB10_GCOUPLE=0.8 --setenv DSGB10_GATE_SEP=1 \
 --setenv DSGB10_COPY=1 --setenv DSGB10_COPY_SELF=1 --setenv DSGB10_COPY_SAM=1 --setenv DSGB10_COPY_ROWS=64 --setenv DSGB10_COPY_SHARED=64 --setenv DSGB10_COPY_N0=31 --setenv DSGB10_COPY_RESET=1 --setenv DSGB10_COPY_MODE=1 --setenv DSGB10_COPY_MATCH=6 --setenv DSGB10_COPY_ENTER=10 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1 \
 --setenv DSGB10_COPY_REPO_SEED=1 --setenv DSGB10_COPY_REPO_SEED_PATH=$HOME/ds1214/copy_repo_seed.bin \
---setenv DSGB10_EXACT_SOLO=136 --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 --setenv DSGB10_END_EARLY=1 --setenv DSGB10_OEA=2,24,9 ${PICO_EXTRA:-}"
+--setenv DSGB10_EXACT_SOLO=136 --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 --setenv DSGB10_END_EARLY=1 --slice ${SLICE} --session-gib ${SESSION_GIB} ${PICO_EXTRA:-}"
 
 export DSGB10_FRONT_ARGS="--tokenizer $HOME/ds1214/tokenizer.json --model-name DeepSeek-V4.1-Flash-1214 --encoding 1214 --vision-addr 127.0.0.1:18951 --prediction --max-image-rows-in-flight 40000 --max-tokens 262144 --top-p 1.0 --thinking-reserve 16384 --thinking-reserve-min 2048 --burst-dedup-ms 4 --burst-min-prefix 256 --adaptive-fork-entropy 1.2 --adaptive-fork-min-tok 32 --adaptive-fork-k 3 --no-tool-schema-grammar"
 
