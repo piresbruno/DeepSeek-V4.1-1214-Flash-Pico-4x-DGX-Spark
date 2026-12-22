@@ -673,6 +673,10 @@ class Runner:
             ]
             if self.args.edit_repeats is not None:
                 cmd.extend(["--edit-repeats", str(self.args.edit_repeats)])
+            if self.args.edit_spec:
+                cmd.extend(["--edit-spec", str(expand_path(self.args.edit_spec))])
+            if self.args.edit_repo:
+                cmd.extend(["--edit-repo", str(expand_path(self.args.edit_repo))])
             rc = self.run_command(
                 recipe.label,
                 "edit",
@@ -873,6 +877,14 @@ def validate(args: argparse.Namespace, recipes: dict[str, Recipe]) -> None:
         kl_gold = expand_path(args.kl_gold)
         if not kl_gold.is_file():
             raise Failure(f"--kl-gold not found: {kl_gold}")
+    if args.full_ref:
+        full_ref = expand_path(args.full_ref)
+        if not full_ref.is_file():
+            raise Failure(f"--full-ref not found: {full_ref}")
+    if args.edit_spec and not expand_path(args.edit_spec).is_file():
+        raise Failure(f"--edit-spec not found: {expand_path(args.edit_spec)}")
+    if args.edit_repo and not expand_path(args.edit_repo).is_dir():
+        raise Failure(f"--edit-repo not found: {expand_path(args.edit_repo)}")
 
 
 def dry_run(args: argparse.Namespace, recipes: dict[str, Recipe], run_dir: Path) -> int:
@@ -953,6 +965,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-root", default="~/bench-compare")
     parser.add_argument("--run-name", default="")
     parser.add_argument("--kl-gold", default="", help="Old gold JSON for `--recipe new` when no old run is in this invocation")
+    parser.add_argument("--full-ref", default="", help="Old full-bench JSON for comparing new logprobs")
     parser.add_argument("--sections", default=DEFAULT_SECTIONS)
     parser.add_argument("--depths", default=DEFAULT_DEPTHS)
     parser.add_argument("--prefill-max-tokens", type=int, default=128)
@@ -960,6 +973,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--edit-tasks", default="all")
     parser.add_argument("--edit-repeats", type=int, default=None)
     parser.add_argument("--edit-temperature", default="0")
+    parser.add_argument("--edit-spec", default="", help="Override edit_bench.json path for the edit benchmark")
+    parser.add_argument("--edit-repo", default="", help="Override git checkout used by the edit benchmark")
     parser.add_argument("--skip-kl", action="store_true")
     parser.add_argument("--skip-full", action="store_true")
     parser.add_argument("--skip-edit", action="store_true")
@@ -1009,7 +1024,7 @@ def main() -> int:
         return 2
 
     old_gold = expand_path(args.kl_gold) if args.kl_gold else None
-    old_full: Path | None = None
+    old_full: Path | None = expand_path(args.full_ref) if args.full_ref else None
     failed = False
     active_label: str | None = None
 

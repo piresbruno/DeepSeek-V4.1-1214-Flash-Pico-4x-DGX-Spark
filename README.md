@@ -297,6 +297,10 @@ Default suite:
 
 Results default to `~/bench-compare/<run-name>/` with `manifest.json` and `old/` / `new/` subdirectories.
 
+Comparison/override options:
+- `--kl-gold FILE` and `--full-ref FILE` supply old baseline artifacts for `--recipe new`.
+- `--edit-spec FILE` and `--edit-repo DIR` override the edit benchmark spec/checkout when the sibling bench's pinned commit is unavailable.
+
 Irori options:
 - `--irori-url http://10.0.10.9:3947` (or `IRORI_URL=...`) selects the hub; override it if your hub is elsewhere.
 - `--old-setup NAME|ID` and `--new-setup NAME|ID` override automatic `scriptStart` discovery.
