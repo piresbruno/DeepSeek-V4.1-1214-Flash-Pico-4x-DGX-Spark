@@ -55,7 +55,10 @@ fi
 if [ "${1:-start}" = "start" ] || [ "${1:-start}" = "restart" ]; then
   EVICT_SCRIPT="$HOME/ds1214/pico/ds41f-4xgx10-switchless/tools/evict_cache.py"
   EVICT_PATHS="~/ds1214/hf-official ~/ds1214/engram-src ~/ds1214/weights ~/ds1214/engram ~/ds1214/spill"
-  PEERS="${DSGB10_PEERS:-node1 node2 node3}"
+  if [ -z "${DSGB10_PEERS:-}" ] && [ -r "$FLEET" ]; then
+    DSGB10_PEERS="$(awk -F= '/^RANK[123]_SSH=/{printf "%s ", $2}' "$FLEET")"
+  fi
+  PEERS="${DSGB10_PEERS:-}"
   if [ -f "$EVICT_SCRIPT" ]; then
     python3 "$EVICT_SCRIPT" ~/ds1214/hf-official ~/ds1214/engram-src ~/ds1214/weights ~/ds1214/engram ~/ds1214/spill >/dev/null 2>&1 &
     for host in $PEERS; do

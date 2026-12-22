@@ -178,7 +178,7 @@ for p in \
   wave3-ds1214-ratchet.patch \
   wave4-ds1214-ratchet.patch \
   wave5-ds1214-iq-speed.patch; do
-  git -C ~/ds1214/pico apply --whitespace=nowarn "$HOME/ds1214-recipe/patches/$p"
+  git -C ~/ds1214/pico apply --ignore-whitespace --whitespace=nowarn "$HOME/ds1214-recipe/patches/$p"
 done
 ```
 
@@ -198,7 +198,32 @@ cp ~/ds1214/build-w5/server/dsgb10_rank ~/ds1214/bin/dsgb10_rank
 cp ~/ds1214/pico/ds41f-4xgx10-switchless/frontend/target/release/dsfront ~/ds1214/bin/dsfront
 ```
 
-### 3. Download Stock `1214` Weights, Convert, Pack Engram & Launch Wave 5
+### 3. Prepare `1214` Weights, Engram, Fleet & Launch Wave 5
+
+#### Option A — Reuse existing converted `1214` rank assets (recommended)
+
+If another 1214 deployment already has converted rank weights, Engram shards, a `tokenizer.json` and a working `fleet.conf` under `~/dsgb10` on all four boxes, reuse them read-only instead of downloading and converting again:
+
+```bash
+# Stop the sibling service first: both stacks use the same four ranks.
+FLEET_SRC=/path/to/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark/fleet.conf \
+  bash ~/ds1214-recipe/scripts/prepare-shared-1214.sh
+
+# Optional: reuse its API key for this recipe (~/.ds1214_token, mode 600)
+API_KEY_SRC=~/dsgb10-data/api-key \
+FLEET_SRC=/path/to/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark/fleet.conf \
+  bash ~/ds1214-recipe/scripts/prepare-shared-1214.sh
+```
+
+The script:
+- Creates `~/ds1214/{bin,engram,engram-src,logs,service,spill,weights}` on rank 0.
+- Symlinks rank-specific weights, Engram shards and `tokenizer.json` from `~/dsgb10` into `~/ds1214`.
+- Copies `cfmlp_1214_w1g.bin` (and optional `copy_repo_seed.bin`) to rank 0 and all three workers.
+- Generates `~/ds1214/fleet.conf` from the existing fleet file, preserving hostnames, SSH targets, ring IPs and `ENGRAM_READ_BATCH`, and copying it to ranks 1–3.
+- Prepares the same read-only links on ranks 1–3 over SSH and keeps `~/ds1214/spill` separate.
+- Supports `DRY_RUN=1`, `SKIP_REMOTE=1`, `SHARED_ROOT=...`, `DATA_ROOT=...`, `FORCE=1`.
+
+#### Option B — Download stock `1214` weights, convert and pack from scratch
 
 ```bash
 bash ~/ds1214-recipe/scripts/download_ds1214.sh ~/ds1214/hf-official
@@ -215,15 +240,19 @@ ln -sfn ~/ds1214/engram-src/engram-l1-r0of4.bin ~/ds1214/engram/engram-l1-r0of4.
 ln -sfn ~/ds1214/engram-src/engram-l14-r0of4.bin ~/ds1214/engram/engram-l14-r0of4.bin
 ln -sfn ~/ds1214/engram-src/engram_hashmap.bin ~/ds1214/engram/engram_hashmap.bin
 cp ~/ds1214-recipe/cfmlp_1214_w1g.bin ~/ds1214/cfmlp_1214_w1g.bin
+```
 
-# Launch Wave 5 Champion (:8888/v1) + optional TSI Companion (:8889/v1 on spare Grace cores)
+For Option B, distribute `rank{1..3}.dsw`, `engram-l{1,14}-r{1..3}of4.bin`, `engram_hashmap.bin`, `cfmlp_1214_w1g.bin`, `awq_scales_1214.bin` (if generated), and `copy_repo_seed.bin` to `~/ds1214/` on ranks `1..3`, copy [`fleet.conf.example`](fleet.conf.example) to `~/ds1214/fleet.conf`, and create `~/.ds1214_token` (`chmod 600`).
+
+#### Launch
+
+```bash
+# Launch Wave 5 Champion at DSGB10_ADDR:8888/v1 (see README for env overrides)
 bash ~/ds1214-recipe/scripts/start-1214-w5.sh start
 bash ~/ds1214-recipe/scripts/start-tsi-companion.sh start
 # Stop:
 bash ~/ds1214-recipe/scripts/stop-1214.sh
 ```
-
-Distribute `rank{1..3}.dsw`, `engram-l{1,14}-r{1..3}of4.bin`, `engram_hashmap.bin`, `cfmlp_1214_w1g.bin`, `awq_scales_1214.bin` (if generated), and `copy_repo_seed.bin` to `~/ds1214/` on ranks `1..3`, copy [`fleet.conf.example`](fleet.conf.example) to `~/ds1214/fleet.conf`, and create your API token file (`chmod 600 ~/.ds1214_token`).
 
 ---
 
