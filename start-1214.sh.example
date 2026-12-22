@@ -42,6 +42,14 @@ export DSGB10_STORE_RAM_GIB="${DSGB10_STORE_RAM_GIB:-$SESSION_GIB}"
 export DSGB10_SESSION_MARGIN_GIB="${DSGB10_SESSION_MARGIN_GIB:-6.5}"
 export DSGB10_STORE_MIN_AVAIL_GIB="${DSGB10_STORE_MIN_AVAIL_GIB:-6.0}"
 
+# Under an Irori setup with capture proxy enabled, the proxy owns the public port
+# and injects PORT=<free loopback port> for dsfront.
+if [ -n "${PORT:-}" ]; then
+  echo "PORT=$PORT given (Irori capture proxy in front): dsfront on 127.0.0.1:$PORT"
+  export DSGB10_ADDR=127.0.0.1
+  export DSGB10_PORT="$PORT"
+fi
+
 # Reclaim Linux page cache across all 4 ranks before engine startup so Rank 0 keeps full MemFree
 # and active prefix-cache session store headroom (+0.00 MiB swap under load).
 if [ "${1:-start}" = "start" ] || [ "${1:-start}" = "restart" ]; then
