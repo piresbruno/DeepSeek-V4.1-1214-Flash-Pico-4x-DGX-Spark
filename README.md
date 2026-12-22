@@ -278,10 +278,15 @@ python3 scripts/bench_compare.py --run-name 2026-12-22-a
 python3 scripts/bench_compare.py --recipe old --run-name old-only
 python3 scripts/bench_compare.py --recipe new --kl-gold ~/bench-compare/old-only/old/kl-gold.json
 
+# Benchmark an already-running setup without stopping/starting it
+python3 scripts/bench_compare.py --attach --recipe old --run-name old-running
+
 # Faster subset / optional stability pass
 python3 scripts/bench_compare.py --skip-edit --skip-prefill
 python3 scripts/bench_compare.py --include-torture
 ```
+
+`--attach` requires `--recipe old` or `--recipe new`; it skips stop/start and the final stop, verifies the selected service is healthy, and leaves it untouched.
 
 Default suite:
 - `kl_parity_gate.py`: old `record`, new `compare` against old gold.

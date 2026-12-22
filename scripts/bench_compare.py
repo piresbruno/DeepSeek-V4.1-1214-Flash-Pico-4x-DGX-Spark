@@ -223,6 +223,7 @@ class Runner:
             "model": args.model,
             "config": {
                 "manager": args.manager,
+                "attach": args.attach,
                 "irori_url": args.irori_url if args.manager == "irori" else None,
                 "sections": args.sections,
                 "prefill_depths": args.depths,
@@ -877,11 +878,15 @@ def validate(args: argparse.Namespace, recipes: dict[str, Recipe]) -> None:
 def dry_run(args: argparse.Namespace, recipes: dict[str, Recipe], run_dir: Path) -> int:
     print(f"DRY RUN: results would be saved under {run_dir}")
     print(f"Manager: {args.manager}")
+    if args.attach:
+        print("Attach mode: service lifecycle is skipped; the selected recipe must already be running")
     print(f"Targets: {', '.join(args.targets)}")
     for label in ("old", "new"):
         recipe = recipes[label]
         print(f"[{label}] dir={recipe.directory} port={recipe.port} base={recipe.base_url}")
-        if args.manager == "irori":
+        if args.attach:
+            print(f"[{label}] lifecycle: skipped (attach)")
+        elif args.manager == "irori":
             print(
                 f"[{label}] Irori setup: {recipe.setup_name} ({recipe.setup_id}) "
                 f"@{args.irori_url}"
@@ -908,7 +913,9 @@ def dry_run(args: argparse.Namespace, recipes: dict[str, Recipe], run_dir: Path)
             print(f"[{label}] prefill_sweep --depths {args.depths} -> {out_dir / 'prefill.json'}")
         if args.include_torture:
             print(f"[{label}] torture phase A -> {out_dir / 'torture-phase-a.json'}")
-    if args.leave_running != "none":
+    if args.attach:
+        print("After benchmarks, leave the attached service untouched")
+    elif args.leave_running != "none":
         print(f"After benchmarks, leave running: {args.leave_running}")
     else:
         print("After benchmarks, leave both stacks stopped")
@@ -925,6 +932,11 @@ def parse_args() -> argparse.Namespace:
         choices=("irori", "direct"),
         default="irori",
         help="Service lifecycle manager (default: irori; direct bypasses Irori)",
+    )
+    parser.add_argument(
+        "--attach",
+        action="store_true",
+        help="Do not start/stop; benchmark the already-running selected recipe (requires --recipe old|new)",
     )
     parser.add_argument("--irori-url", default=DEFAULT_IRORI_URL)
     parser.add_argument("--old-setup", default="", help="Irori setup name or id (default: match old start.sh)")
@@ -965,6 +977,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     args.targets = ["old", "new"] if args.recipe == "both" else [args.recipe]
+    if args.attach and len(args.targets) != 1:
+        parser.error("--attach requires --recipe old or --recipe new")
     return args
 
 
@@ -1000,13 +1014,24 @@ def main() -> int:
     active_label: str | None = None
 
     try:
-        runner.stop_all()
+        if args.attach:
+            attached = recipes[args.targets[0]]
+            if not health_ok(attached):
+                raise Failure(
+                    f"{attached.label} is not healthy at {attached.root_url}/health; "
+                    "start it before using --attach"
+                )
+        else:
+            runner.stop_all()
         for label in args.targets:
             recipe = recipes[label]
             # Stop both every time so a previous target cannot overlap this one.
-            runner.stop_all()
-            runner.start_recipe(recipe)
-            active_label = label
+            if args.attach:
+                active_label = label
+            else:
+                runner.stop_all()
+                runner.start_recipe(recipe)
+                active_label = label
             if label == "new" and old_gold is not None and not old_gold.is_file():
                 runner.note_failure("new", "kl-compare", f"old gold missing: {old_gold}")
             runner.run_benchmarks(recipe, old_gold, old_full)
@@ -1017,10 +1042,11 @@ def main() -> int:
                 candidate_full = run_dir / "old" / "full-bench.json"
                 if candidate_full.is_file():
                     old_full = candidate_full
-            runner.stop_all()
+            if not args.attach:
+                runner.stop_all()
             active_label = None
 
-        if args.leave_running != "none":
+        if args.leave_running != "none" and not args.attach:
             runner.start_recipe(recipes[args.leave_running])
             active_label = args.leave_running
             runner.manifest["leave_running"] = args.leave_running
@@ -1032,7 +1058,7 @@ def main() -> int:
         failed = True
         runner.note_failure(active_label or "runner", "orchestration", str(exc))
     finally:
-        if failed:
+        if failed and not args.attach:
             try:
                 runner.stop_all()
                 active_label = None
