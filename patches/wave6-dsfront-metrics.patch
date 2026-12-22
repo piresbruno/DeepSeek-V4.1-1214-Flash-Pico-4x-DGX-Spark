@@ -1,0 +1,630 @@
+diff --git a/ds41f-4xgx10-switchless/frontend/src/server.rs b/ds41f-4xgx10-switchless/frontend/src/server.rs
+--- a/ds41f-4xgx10-switchless/frontend/src/server.rs
++++ b/ds41f-4xgx10-switchless/frontend/src/server.rs
+@@ -1,4 +1,4 @@
+-//! OpenAI-compatible HTTP server: /v1/models, /v1/chat/completions (streaming and not), /health.
++//! OpenAI-compatible HTTP server: /v1/models, /v1/chat/completions (streaming and not), /health, and /metrics.
+ //!
+ //! Requests are rendered with the publisher's chat encoding the way the kit's SGLang does it (tools
+ //! hosted on a leading system message, effort tiers from chat_template_kwargs or reasoning_effort),
+@@ -106,6 +106,55 @@
+ /// requests may need more (--max-body-mb); see docs/vision.md for what a large body costs in memory.
+ pub const DEFAULT_MAX_BODY_BYTES: usize = 64 << 20;
+ 
++/// Scrapes read completed-request counters together so their deltas cover the same requests.
++#[derive(Clone, Copy, Default)]
++struct CompletionMetrics {
++    prompt_tokens: u64,
++    cached_tokens: u64,
++    ttft: Duration,
++    prefill: Duration,
++    /// engine time between receiving the submit and starting it (`Done.queue_us`): waiting for a slot
++    queue: Duration,
++    /// engine time from the first token to the end (`Done.decode_us`)
++    decode: Duration,
++    /// the engine's tokens over that decode time (`Done.completion_tokens`): the TPOT summary's count
++    decode_tokens: u64,
++    count: u64,
++}
++
++/// A request's share of the `context_tokens` gauge: its prompt, plus each token the engine sends,
++/// held from the start until DONE or until the request is dropped, whichever comes first.
++struct ContextShare {
++    gauge: Arc<AtomicU64>,
++    held: u64,
++}
++
++impl ContextShare {
++    fn new(gauge: &Arc<AtomicU64>, prompt: usize) -> ContextShare {
++        gauge.fetch_add(prompt as u64, Ordering::Relaxed);
++        ContextShare { gauge: gauge.clone(), held: prompt as u64 }
++    }
++
++    fn grow(&mut self, n: usize) {
++        self.gauge.fetch_add(n as u64, Ordering::Relaxed);
++        self.held += n as u64;
++    }
++
++    fn shrink(&mut self, n: usize) {
++        let d = (n as u64).min(self.held);
++        if d > 0 {
++            self.gauge.fetch_sub(d, Ordering::Relaxed);
++            self.held -= d;
++        }
++    }
++}
++
++impl Drop for ContextShare {
++    fn drop(&mut self) {
++        self.gauge.fetch_sub(self.held, Ordering::Relaxed);
++    }
++}
++
+ /// Bounded in-memory LRU cache of ViT-encoded inline images (`data:` / base64 only, never remote URLs)
+ /// so multi-turn image follow-ups skip the ~500 ms ViT encoder round-trip.
+ const IMG_CACHE_MAX_ENTRIES: usize = 16;
+@@ -215,6 +264,9 @@
+     /// Pre-tokenized compact `\n</think>\n` wrap for `<think>` loop-breaker pivot (computed once at startup).
+     loop_break_wrap_ids: Vec<u32>,
+     counter: AtomicU64,
++    completion_metrics: Mutex<CompletionMetrics>,
++    /// prompt plus tokens so far, summed over the requests in flight (see `ContextShare`)
++    context_tokens: Arc<AtomicU64>,
+ }
+ 
+ const THINK_WRAP_PRE: &str = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
+@@ -265,6 +317,8 @@
+             wrap_ids,
+             loop_break_wrap_ids,
+             counter: AtomicU64::new(0),
++            completion_metrics: Mutex::default(),
++            context_tokens: Arc::default(),
+         })
+     }
+ 
+@@ -327,6 +381,7 @@
+     let max_body = app.cfg.max_body_bytes;
+     let routes = Router::new()
+         .route("/health", get(health))
++        .route("/metrics", get(metrics))
+         .route("/v1/models", get(models))
+         .route("/v1/models/{id}", get(model_by_id))
+         .route("/v1/chat/completions", post(chat))
+@@ -459,6 +514,52 @@
+     }
+ }
+ 
++/// Prometheus exposition with the TensorFold names consumed by sparkDash.
++async fn metrics(State(app): State<Arc<App>>) -> Response {
++    let (running, waiting) = app.gate.load();
++    let generated = app.engine.generation_tokens();
++    let completed = *app.completion_metrics.lock().unwrap();
++    let context = app.context_tokens.load(Ordering::Relaxed);
++    let mut body = format!(
++        "# TYPE tensorfold:requests_running gauge\ntensorfold:requests_running {running}\n\
++# TYPE tensorfold:requests_waiting gauge\ntensorfold:requests_waiting {waiting}\n\
++# TYPE tensorfold:generation_tokens_total counter\ntensorfold:generation_tokens_total {generated}\n\
++# TYPE tensorfold:prompt_tokens_total counter\ntensorfold:prompt_tokens_total {}\n\
++# TYPE tensorfold:prompt_tokens_cached_total counter\ntensorfold:prompt_tokens_cached_total {}\n\
++# TYPE tensorfold:time_to_first_token_seconds summary\ntensorfold:time_to_first_token_seconds_sum {}\n\
++tensorfold:time_to_first_token_seconds_count {}\n\
++# TYPE tensorfold:request_prefill_seconds summary\ntensorfold:request_prefill_seconds_sum {}\n\
++tensorfold:request_prefill_seconds_count {}\n\
++# TYPE tensorfold:request_queue_seconds summary\ntensorfold:request_queue_seconds_sum {}\n\
++tensorfold:request_queue_seconds_count {}\n\
++# TYPE tensorfold:request_decode_seconds summary\ntensorfold:request_decode_seconds_sum {}\n\
++tensorfold:request_decode_seconds_count {}\n\
++# TYPE tensorfold:request_time_per_output_token_seconds summary\n\
++tensorfold:request_time_per_output_token_seconds_sum {}\n\
++tensorfold:request_time_per_output_token_seconds_count {}\n\
++# TYPE tensorfold:context_tokens gauge\ntensorfold:context_tokens {context}\n",
++        completed.prompt_tokens,
++        completed.cached_tokens,
++        completed.ttft.as_secs_f64(),
++        completed.count,
++        completed.prefill.as_secs_f64(),
++        completed.count,
++        completed.queue.as_secs_f64(),
++        completed.count,
++        completed.decode.as_secs_f64(),
++        completed.count,
++        completed.decode.as_secs_f64(),
++        completed.decode_tokens,
++    );
++    if let Some(info) = app.engine.info() {
++        body.push_str(&format!(
++            "# TYPE tensorfold:max_context_tokens gauge\ntensorfold:max_context_tokens {}\n",
++            info.max_context
++        ));
++    }
++    (StatusCode::OK, [("content-type", "text/plain; version=0.0.4")], body).into_response()
++}
++
+ /// Opt-in virtual model suffixes exposed by `dsfront`. Standard base model requests stay on
+ /// `VirtualModel::Base` with a 100% byte-identical, zero-overhead hot path.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+@@ -1779,6 +1880,11 @@
+     cont_flags: u32,
+     loop_mode: bool,
+     cached_phase1: Option<u32>,
++    /// the engine's figures summed over the request's submissions (the thinking reserve adds a second)
++    engine_queue: Duration,
++    engine_prefill: Duration,
++    engine_decode: Duration,
++    engine_tokens: u64,
+     /// every id the engine sent (the session holds these)
+     ids: Vec<u32>,
+     /// ids that count as output (up to a stop string, a loop or a stop id)
+@@ -1787,8 +1893,11 @@
+     gen_ends: Vec<usize>,
+     stopped: Option<Finish>,
+     done: bool,
++    received_at: Instant,
+     t0: Instant,
+     first_token: Option<Instant>,
++    /// this request in the `context_tokens` gauge until DONE (or until it is dropped)
++    context: Option<ContextShare>,
+ }
+ 
+ impl Gen {
+@@ -1823,7 +1932,7 @@
+             };
+             match ev {
+                 EngineEvent::Tokens(t) => {
+-                    if self.first_token.is_none() {
++                    if !t.ids.is_empty() && self.first_token.is_none() {
+                         self.first_token = Some(Instant::now());
+                         // Leader's prefill is complete & engine KV snapshots are populated:
+                         // immediately release all burst followers into warm prefix-cache hits!
+@@ -1831,6 +1940,9 @@
+                             guard.mark_prefill_done();
+                         }
+                     }
++                    if let Some(c) = &mut self.context {
++                        c.grow(t.ids.len());
++                    }
+                     let k_top = self.n_top_logprobs as usize;
+                     let engine_k_top = self.engine_n_top_logprobs as usize;
+                     let out_start = out.len();
+@@ -2000,7 +2112,12 @@
+                 }
+                 EngineEvent::Done(d) => {
+                     self.done = true;
++                    self.engine_queue += Duration::from_micros(d.queue_us);
++                    self.engine_prefill += Duration::from_micros(d.prefill_us);
++                    self.engine_decode += Duration::from_micros(d.decode_us);
++                    self.engine_tokens += u64::from(d.completion_tokens);
+                     if d.reason == DoneReason::Error {
++                        self.context.take();
+                         self.burst_leader = None;
+                         self.app.burst_dedup.invalidate_session(self.session_id);
+                         self.app.sessions.lock().unwrap().abandon(self.session_id);
+@@ -2045,6 +2162,9 @@
+                                     }
+                                 }
+                                 self.kept = self.ids.len();
++                                if let Some(c) = &mut self.context {
++                                    c.grow(wrap_slice.len());
++                                }
+                                 self.parser.push_think_end_wrap("\n", "\n", out);
+                                 let phase2_max = (rem_budget as usize).min(self.ctx_limit - total_len) as u32;
+                                 let submit2 = Submit {
+@@ -2164,6 +2284,9 @@
+                                         }
+                                     }
+                                     self.kept = self.ids.len();
++                                    if let Some(c) = &mut self.context {
++                                        c.grow(wrap_slice.len());
++                                    }
+                                     if in_reas {
+                                         self.parser.push_think_end_wrap(wrap_pre, wrap_post, out);
+                                         if !wrap_pre.trim().is_empty() {
+@@ -2239,6 +2362,9 @@
+                         if self.ids.last().copied() == self.app.eos_id {
+                             self.ids.pop();
+                             self.kept = self.ids.len();
++                            if let Some(c) = &mut self.context {
++                                c.shrink(1);
++                            }
+                             if self.app.cfg.loop_guard.is_some() {
+                                 self.gen_ends.pop();
+                                 let new_bytes = self.gen_ends.last().copied().unwrap_or(0);
+@@ -2301,6 +2427,7 @@
+                             }
+                         }
+                     }
++                    self.context.take();
+                     if self.stopped.is_none() {
+                         self.flush(out);
+                     }
+@@ -2351,6 +2478,18 @@
+                     };
+                     let total = self.t0.elapsed().as_secs_f64();
+                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
++                    if let Some(first_token) = self.first_token {
++                        let mut completed = self.app.completion_metrics.lock().unwrap();
++                        let prompt = usage.prompt as u64;
++                        completed.prompt_tokens += prompt;
++                        completed.cached_tokens += u64::from(usage.cached).min(prompt);
++                        completed.ttft += first_token.saturating_duration_since(self.received_at);
++                        completed.prefill += self.engine_prefill;
++                        completed.queue += self.engine_queue;
++                        completed.decode += self.engine_decode;
++                        completed.decode_tokens += self.engine_tokens;
++                        completed.count += 1;
++                    }
+                     if let Some(dir) = &self.app.cfg.dump_dir {
+                         // the output's ids: the first `kept` count as output, the rest came after a stop
+                         let rec = json!({"req_id": self.req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
+@@ -2622,6 +2761,7 @@
+     } else {
+         0
+     };
++    let prompt_tokens_len = plan.ids.len();
+     Ok(Gen {
+         app: app.clone(),
+         _pass: pass,
+@@ -2667,14 +2807,20 @@
+         cont_flags: base_flags,
+         loop_mode: p.loop_mode,
+         cached_phase1: None,
++        engine_queue: Duration::ZERO,
++        engine_prefill: Duration::ZERO,
++        engine_decode: Duration::ZERO,
++        engine_tokens: 0,
+         ids: Vec::new(),
+         kept: 0,
+         gen_bytes: Vec::new(),
+         gen_ends: Vec::new(),
+         stopped: None,
+         done: false,
++        received_at: Instant::now(),
+         t0: Instant::now(),
+         first_token: None,
++        context: Some(ContextShare::new(&app.context_tokens, prompt_tokens_len)),
+     })
+ }
+ 
+@@ -2862,6 +3008,7 @@
+         plan.base_session_id,
+         plan.reused
+     );
++    let prompt_tokens_len = ids.len();
+     Ok(Gen {
+         app: app.clone(),
+         _pass: pass,
+@@ -2903,14 +3050,20 @@
+         cont_flags: FLAG_KEEP,
+         loop_mode: p.loop_mode,
+         cached_phase1: None,
++        engine_queue: Duration::ZERO,
++        engine_prefill: Duration::ZERO,
++        engine_decode: Duration::ZERO,
++        engine_tokens: 0,
+         ids: Vec::new(),
+         kept: 0,
+         gen_bytes: Vec::new(),
+         gen_ends: Vec::new(),
+         stopped: None,
+         done: false,
++        received_at: Instant::now(),
+         t0: Instant::now(),
+         first_token: None,
++        context: Some(ContextShare::new(&app.context_tokens, prompt_tokens_len)),
+     })
+ }
+ 
+@@ -3557,6 +3710,7 @@
+         "req {req_id} adaptive-fork: session {session_id}, a fork of {base_session_id}: {prefix_hint} prefix ids (t_fork={t_fork}, temp={temp:.2})"
+     );
+     let premature_eos_retries = if p.mode == ThinkingMode::Thinking && max_new >= 16 { 1 } else { 0 };
++    let prompt_tokens_len = fork_prompt_ids.len();
+     Ok(Gen {
+         app: app.clone(),
+         _pass: None,
+@@ -3603,14 +3757,20 @@
+         cont_flags: base_flags,
+         loop_mode: p.loop_mode,
+         cached_phase1: None,
++        engine_queue: Duration::ZERO,
++        engine_prefill: Duration::ZERO,
++        engine_decode: Duration::ZERO,
++        engine_tokens: 0,
+         ids: Vec::new(),
+         kept: 0,
+         gen_bytes: Vec::new(),
+         gen_ends: Vec::new(),
+         stopped: None,
+         done: false,
++        received_at: Instant::now(),
+         t0: Instant::now(),
+         first_token: None,
++        context: Some(ContextShare::new(&app.context_tokens, prompt_tokens_len)),
+     })
+ }
+ 
+diff --git a/ds41f-4xgx10-switchless/frontend/src/engine.rs b/ds41f-4xgx10-switchless/frontend/src/engine.rs
+--- a/ds41f-4xgx10-switchless/frontend/src/engine.rs
++++ b/ds41f-4xgx10-switchless/frontend/src/engine.rs
+@@ -33,6 +33,7 @@
+     conn: Mutex<Conn>,
+     connected: AtomicBool,
+     next_req: AtomicU64,
++    generation_tokens: AtomicU64,
+     info: watch::Sender<Option<Arc<HelloEngine>>>,
+ }
+ 
+@@ -50,6 +51,7 @@
+             conn: Mutex::new(Conn::default()),
+             connected: AtomicBool::new(false),
+             next_req: AtomicU64::new(1),
++            generation_tokens: AtomicU64::new(0),
+             info,
+         });
+         tokio::spawn(run(inner.clone()));
+@@ -61,6 +63,10 @@
+         self.inner.info.borrow().clone()
+     }
+ 
++    pub(crate) fn generation_tokens(&self) -> u64 {
++        self.inner.generation_tokens.load(Ordering::Relaxed)
++    }
++
+     /// Lock-free, zero-allocation connectivity check.
+     pub fn is_connected(&self) -> bool {
+         self.inner.connected.load(Ordering::Acquire)
+@@ -297,6 +303,7 @@
+         });
+         match frame {
+             Ok(Frame::Tokens(t)) => {
++                inner.generation_tokens.fetch_add(t.ids.len() as u64, Ordering::Relaxed);
+                 if !local_pending.contains_key(&t.req_id) {
+                     drain_new(&mut local_pending);
+                 }
+diff --git a/ds41f-4xgx10-switchless/frontend/src/gate.rs b/ds41f-4xgx10-switchless/frontend/src/gate.rs
+--- a/ds41f-4xgx10-switchless/frontend/src/gate.rs
++++ b/ds41f-4xgx10-switchless/frontend/src/gate.rs
+@@ -176,6 +176,12 @@
+         self.notify.notify_waiters();
+     }
+ 
++    /// (in flight, waiting at the gate): the two gauges `/metrics` exports.
++    pub fn load(&self) -> (u32, u32) {
++        let s = self.st.lock().unwrap();
++        (s.in_flight, s.waiting)
++    }
++
+     pub fn status(&self, connected: bool) -> String {
+         let s = self.st.lock().unwrap();
+         format!(
+diff --git a/ds41f-4xgx10-switchless/frontend/tools/metrics_test.py b/ds41f-4xgx10-switchless/frontend/tools/metrics_test.py
+new file mode 100644
+--- /dev/null
++++ b/ds41f-4xgx10-switchless/frontend/tools/metrics_test.py
+@@ -0,0 +1,226 @@
++#!/usr/bin/env python3
++"""Exact /metrics checks against a scripted rank-zero peer (stdlib only).
++
++    python3 frontend/tools/metrics_test.py frontend/target/release/dsfront tokenizer.json
++
++The test starts its own frontend on loopback. Frame layouts are in docs/protocol.md.
++"""
++
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import closing
++import http.client
++import json
++from pathlib import Path
++from select import select
++import socket
++import struct
++import subprocess
++import sys
++import tempfile
++import time
++
++
++# dsfront answers 400 without a model and 404 for any name but its --model-name
++MODEL = "metrics-test"
++
++def send_frame(peer, kind, payload):
++    peer.sendall(struct.pack("<IHH", len(payload), kind, 0) + payload)
++
++
++def read_frame(reader):
++    size, kind, _ = struct.unpack("<IHH", reader.read(8))
++    payload = reader.read(size)
++    assert len(payload) == size, "truncated rank-zero frame"
++    return kind, payload
++
++
++def submit_frame(reader):
++    while True:
++        kind, payload = read_frame(reader)
++        if kind == 0x02:  # SUBMIT
++            return struct.unpack_from("<Q", payload)[0], struct.unpack_from("<I", payload, 64)[0]
++        assert kind == 0x04, f"expected SUBMIT, received {kind:#x}"  # RELEASE
++
++
++def exercise(port, peer, reader, token):
++    def get_samples():
++        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as client:
++            client.request("GET", "/metrics")
++            reply = client.getresponse()
++            assert reply.status == 200
++            return {name: float(value) for line in reply.read().decode().splitlines()
++                    if line.startswith("tensorfold:")
++                    for name, value in [line.removeprefix("tensorfold:").split()]}
++
++    def wait_for_samples(predicate):
++        deadline = time.monotonic() + 5
++        while True:
++            try:
++                samples = get_samples()
++                if predicate(samples):
++                    return samples
++            except ConnectionRefusedError:
++                pass
++            assert time.monotonic() < deadline, "expected metrics were not observed"
++            time.sleep(0.01)
++
++    def post(client, content, stream=False, **extra):
++        client.request("POST", "/v1/chat/completions", json.dumps({"model": MODEL, "stream": stream, "messages": [
++            {"role": "user", "content": content}], **extra}), {"Content-Type": "application/json"})
++
++    def chat(content, **extra):
++        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=6)) as client:
++            post(client, content, **extra)
++            reply = client.getresponse()
++            return reply.status, json.load(reply)
++
++    def tokens(request, ids):
++        send_frame(peer, 0x82, struct.pack(f"<QII{len(ids)}I", request, len(ids), 0, *ids))
++
++    def done(request, reason, prompt, cached, generated, prefill, error=b""):
++        send_frame(peer, 0x83, struct.pack("<QIIIIQQQII", request, reason, prompt, cached,
++                                          generated, 11_000, prefill, 23_000, len(error), 0) + error)
++
++    def completed(samples):
++        return tuple(samples[name] for name in (
++            "prompt_tokens_total", "prompt_tokens_cached_total", "request_prefill_seconds_sum",
++            "request_prefill_seconds_count", "time_to_first_token_seconds_count",
++            "request_queue_seconds_sum", "request_queue_seconds_count",
++            "request_decode_seconds_sum", "request_decode_seconds_count",
++            "request_time_per_output_token_seconds_sum", "request_time_per_output_token_seconds_count"))
++
++    generation = "generation_tokens_total"
++    # /metrics answers before the frontend has read HELLO_ENGINE; max_context_tokens appears with it
++    start = wait_for_samples(lambda samples: samples["requests_running"] == 0 and "max_context_tokens" in samples)
++    assert start[generation] == 0 and start["context_tokens"] == 0, start
++    assert start["max_context_tokens"] == 4096, "the context window from HELLO_ENGINE"
++    with ThreadPoolExecutor(1) as executor:
++        # Offsets and values come from the wire contract, independent of HTTP usage.
++        good = executor.submit(chat, "known metrics")
++        request, prompt = submit_frame(reader)
++        assert prompt > 2
++        assert get_samples()["context_tokens"] == prompt, "a request holds its prompt from SUBMIT"
++        time.sleep(0.1)  # Make frontend TTFT strictly larger than the scripted 70 ms prefill.
++        tokens(request, [token])
++        wait_for_samples(lambda samples: samples["context_tokens"] == prompt + 1)
++        # Report a different DONE prompt length to pin the exporter to SUBMIT.
++        done(request, 0, prompt + 7, 2, 1, 70_000)
++        status, body = good.result()
++        assert status == 200 and body["usage"]["prompt_tokens"] == prompt, body
++        samples = get_samples()
++        assert completed(samples) == (prompt, 2, 0.07, 1, 1, 0.011, 1, 0.023, 1, 0.023, 1), f"wire prompt, cache and timings: {samples}"
++        assert samples["context_tokens"] == 0, f"DONE releases the request's context: {samples}"
++        assert samples[generation] == 1 and samples["time_to_first_token_seconds_sum"] > 0.07, samples
++
++        for name, ids, reason, expected_status in (
++            ("no tokens", None, 2, 200), ("empty frame", [], 0, 200), ("engine error", [token], 4, 500),
++        ):
++            reply = executor.submit(chat, name)
++            request, length = submit_frame(reader)
++            if ids is not None:
++                tokens(request, ids)
++            done(request, reason, length, 0, len(ids or ()), 30_000, b"scripted error" if reason == 4 else b"")
++            assert reply.result()[0] == expected_status, name
++            current = get_samples()
++            assert completed(current) == completed(samples), f"{name} must not enter the completed cohort: {current}"
++            assert current["time_to_first_token_seconds_sum"] == samples["time_to_first_token_seconds_sum"], name
++            assert current[generation] == samples[generation] + len(ids or ()), name
++            samples = current
++
++        clamped = executor.submit(chat, "cache clamp")
++        request, length = submit_frame(reader)
++        tokens(request, [token] * 3)
++        done(request, 1, length, length + 5, 3, 0)
++        assert clamped.result()[0] == 200
++        samples = get_samples()
++        assert completed(samples) == (prompt + length, 2 + length, 0.07, 2, 2, 0.022, 2, 0.046, 2, 0.046, 4), f"cached prefix clamp, TPOT counts tokens: {samples}"
++
++        # --thinking-reserve: thinking cut off by Length continues as a second SUBMIT of one request.
++        before = samples
++        reserved = executor.submit(chat, "thinking reserve", chat_template_kwargs={"thinking": True}, max_tokens=64)
++        request, length = submit_frame(reader)
++        tokens(request, [token] * 2)
++        done(request, 1, length, 2, 2, 70_000)
++        request, resumed = submit_frame(reader)
++        assert resumed > length + 2, "phase 2 resubmits the prompt, phase 1's tokens and the wrap-up"
++        assert get_samples()["context_tokens"] == resumed, "the request holds its context across phases"
++        tokens(request, [token] * 3)
++        wait_for_samples(lambda now: now["context_tokens"] == resumed + 3)
++        done(request, 0, resumed, length + 2, 3, 30_000)
++        assert reserved.result()[0] == 200
++        samples = get_samples()
++        delta = tuple(round(b - a, 6) for a, b in zip(completed(before), completed(samples)))
++        assert delta == (length, 2, 0.1, 1, 1, 0.022, 1, 0.046, 1, 0.046, 5), f"both phases, one request: {delta}"
++        assert samples["context_tokens"] == 0, samples
++
++    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=3)) as client:
++        post(client, "abandoned stream", stream=True)
++        request, length = submit_frame(reader)
++        tokens(request, [token])
++        with client.getresponse() as reply:
++            assert reply.status == 200
++            for line in reply:
++                if line.startswith(b"data:") and b'"content":"x"' in line:
++                    break
++            else:
++                raise AssertionError("stream ended before the first content token")
++
++    # Give Gen an event with which to observe the closed HTTP stream. CANCEL identifies the request.
++    sent = 1
++    deadline = time.monotonic() + 5
++    while not select([peer], [], [], 0.05)[0]:
++        assert time.monotonic() < deadline, "frontend did not cancel the abandoned stream"
++        tokens(request, [token])
++        sent += 1
++    assert read_frame(reader) == (0x03, struct.pack("<Q", request)), "wrong cancellation"
++    tokens(request, [token] * 4)
++    done(request, 2, length, 0, sent + 4, 0)
++    # A later completion proves the reader has processed both abandoned-request frames.
++    with ThreadPoolExecutor(1) as executor:
++        marker_reply = executor.submit(chat, "after disconnect")
++        marker, length = submit_frame(reader)
++        done(marker, 0, length, 0, 0, 0)
++        assert marker_reply.result()[0] == 200
++    after = get_samples()
++    assert after[generation] == samples[generation] + sent + 4, f"all late token IDs must count: {after}"
++    assert completed(after) == completed(samples), f"disconnect must not enter the completed cohort: {after}"
++    assert after["time_to_first_token_seconds_sum"] == samples["time_to_first_token_seconds_sum"], after
++    assert after["context_tokens"] == 0, f"a dropped request releases its context: {after}"
++    print("Exact rank-zero prompt, cache, prefill, queue, decode, context, completion exclusions and post-disconnect tokens passed.")
++
++
++def main(binary, tokenizer):
++    token = json.loads(Path(tokenizer).read_text())["model"]["vocab"]["x"]
++    with tempfile.TemporaryDirectory(prefix="pico-metrics-", dir="/tmp") as directory, socket.socket(socket.AF_UNIX) as listener:
++        endpoint = str(Path(directory) / "engine.sock")
++        listener.settimeout(6)
++        listener.bind(endpoint)
++        listener.listen(1)
++        with socket.socket() as spare:
++            spare.bind(("127.0.0.1", 0))
++            port = spare.getsockname()[1]
++        server = subprocess.Popen([binary, "serve", "--engine-socket", endpoint, "--tokenizer", tokenizer,
++                                   "--listen", f"127.0.0.1:{port}", "--model-name", MODEL,
++                                   "--thinking-reserve", "64", "--thinking-reserve-min", "1"])
++        try:
++            peer, _ = listener.accept()
++            with peer, peer.makefile("rb") as reader:
++                peer.settimeout(6)
++                assert read_frame(reader) == (0x01, struct.pack("<II", 1, 0))  # HELLO
++                name = b"metrics-test"
++                send_frame(peer, 0x81, struct.pack("<IIIIII", 1, 4096, 150000, 1, 64, len(name)) + name)
++                exercise(port, peer, reader, token)
++        finally:
++            if server.poll() is None:
++                server.terminate()
++                try:
++                    server.wait(timeout=3)
++                except subprocess.TimeoutExpired:
++                    server.kill()
++                    server.wait()
++
++
++if __name__ == "__main__":
++    if len(sys.argv) != 3 or not __debug__:
++        sys.exit("usage: python3 metrics_test.py DSFRONT TOKENIZER_JSON")
++    main(*sys.argv[1:])

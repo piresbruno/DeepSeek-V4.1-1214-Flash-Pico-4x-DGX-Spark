@@ -160,7 +160,7 @@ Built across **`79a64c4..5b4b673`** (22 phases `A–V` + Bug #17/#17b fixes, `10
 
 Run from **rank 0** (`node0`) across your 4× NVIDIA GB10 (`sm_121a`) switchless ConnectX-7 ring.
 
-### 1. Clone Base Pico v2 (`fa535b1`) & Apply All 8 Incremental Patches (Wave 1A → Wave 5)
+### 1. Clone Base Pico v2 (`fa535b1`) & Apply All 9 Incremental Patches (Wave 1A → Wave 6 Metrics)
 
 ```bash
 mkdir -p ~/ds1214/{bin,engram,engram-src,logs,service,spill,weights}
@@ -177,7 +177,8 @@ for p in \
   wave2-ds1214-ratchet.patch \
   wave3-ds1214-ratchet.patch \
   wave4-ds1214-ratchet.patch \
-  wave5-ds1214-iq-speed.patch; do
+  wave5-ds1214-iq-speed.patch \
+  wave6-dsfront-metrics.patch; do
   git -C ~/ds1214/pico apply --ignore-whitespace --whitespace=nowarn "$HOME/ds1214-recipe/patches/$p"
 done
 ```
@@ -196,6 +197,10 @@ python3 ~/ds1214-recipe/scripts/check_sass_and_spills_w2.py ~/ds1214/build-w5/se
 
 cp ~/ds1214/build-w5/server/dsgb10_rank ~/ds1214/bin/dsgb10_rank
 cp ~/ds1214/pico/ds41f-4xgx10-switchless/frontend/target/release/dsfront ~/ds1214/bin/dsfront
+
+# Prometheus /metrics integration check (scripted rank-zero peer, no live engine needed)
+python3 ~/ds1214/pico/ds41f-4xgx10-switchless/frontend/tools/metrics_test.py \
+  ~/ds1214/bin/dsfront ~/ds1214/tokenizer.json
 ```
 
 ### 3. Prepare `1214` Weights, Engram, Fleet & Launch Wave 5
@@ -250,6 +255,8 @@ For Option B, distribute `rank{1..3}.dsw`, `engram-l{1,14}-r{1..3}of4.bin`, `eng
 # Launch Wave 5 Champion at DSGB10_ADDR:8888/v1 (see README for env overrides)
 bash ~/ds1214-recipe/scripts/start-1214-w5.sh start
 bash ~/ds1214-recipe/scripts/start-tsi-companion.sh start
+# Prometheus metrics (TensorFold names consumed by sparkDash):
+curl -s http://127.0.0.1:8888/metrics
 # Stop:
 bash ~/ds1214-recipe/scripts/stop-1214.sh
 ```
@@ -265,7 +272,7 @@ bash ~/ds1214-recipe/scripts/stop-1214.sh
   - Prior Wave Cards: [`assets/ds1214-4x-spark-w4-retina-card.png`](assets/ds1214-4x-spark-w4-retina-card.png) · [`assets/ds1214-4x-spark-w3-retina-card.png`](assets/ds1214-4x-spark-w3-retina-card.png) · [`assets/ds1214-4x-spark-w2-retina-card.png`](assets/ds1214-4x-spark-w2-retina-card.png) · [`assets/ds1214-4x-spark-w1g-retina-card.png`](assets/ds1214-4x-spark-w1g-retina-card.png)
 - **Wave 5 Launch, Audit & Helper Scripts:** [`scripts/start-1214-w5.sh`](scripts/start-1214-w5.sh) · [`scripts/start-tsi-companion.sh`](scripts/start-tsi-companion.sh) · [`scripts/check_sass_and_spills_w2.py`](scripts/check_sass_and_spills_w2.py) · [`scripts/train_cfmlp_w5.py`](scripts/train_cfmlp_w5.py) · [`scripts/wave5_kl_sensitivity_audit.py`](scripts/wave5_kl_sensitivity_audit.py) · [`scripts/evolve_kernels_gb10.py`](scripts/evolve_kernels_gb10.py) · [`scripts/prefill_sweep.py`](scripts/prefill_sweep.py) · [`scripts/torture_swarm_10k_w2.py`](scripts/torture_swarm_10k_w2.py) · [`scripts/stop-1214.sh`](scripts/stop-1214.sh) · [`scripts/vision-enc-1214.sh`](scripts/vision-enc-1214.sh) · [`fleet.conf.example`](fleet.conf.example)
 - **Raw Wave 5 JSON Receipts (`21` files):** [`results/wave5_ratchet/`](results/wave5_ratchet/) (`iq_tier2_base_w5.json` [100% fresh 1,638-item Full Tier-2], `iq_fast_w5.json`, `conc_off_w5_champ.json`, `conc_low_t1_w5_champ.json`, `conc_low_t0_w5_champ.json`, `decode_workloads_final.json`, `prefill_aligned_final.json`, `prefill_4k_128k_warmgpu.json`, `decode_1m_over1m_final.json`, `ruler_and_json36_final.json`, `kl_final.json`, `tool_audit_final.json`, `sass_audit_final.json`, `torture_10k_w5_final.json`, `cluster_telemetry_final.json`, `ablation_summary.json` [22 controlled probes], plus same-commit Pure-FP8 Exact-MoE receipts: `kl_pure_fp8_w5.json`, `decode_workloads_pure_fp8_w5.json`, `prefill_pure_fp8_w5.json`, `conc_off_pure_fp8_w5.json`, `conc_low_t1_pure_fp8_w5.json`)
-- **Base Patches (apply onto `fa535b1` in order):** [`patches/wave1-ds1214-pico.patch`](patches/wave1-ds1214-pico.patch) · [`patches/wave1e-ds1214-megacook.patch`](patches/wave1e-ds1214-megacook.patch) · [`patches/wave1f-ds1214-ratchet.patch`](patches/wave1f-ds1214-ratchet.patch) · [`patches/wave1g-dsfront-budget.patch`](patches/wave1g-dsfront-budget.patch) · [`patches/wave2-ds1214-ratchet.patch`](patches/wave2-ds1214-ratchet.patch) · [`patches/wave3-ds1214-ratchet.patch`](patches/wave3-ds1214-ratchet.patch) · [`patches/wave4-ds1214-ratchet.patch`](patches/wave4-ds1214-ratchet.patch) · [`patches/wave5-ds1214-iq-speed.patch`](patches/wave5-ds1214-iq-speed.patch)
+- **Base Patches (apply onto `fa535b1` in order):** [`patches/wave1-ds1214-pico.patch`](patches/wave1-ds1214-pico.patch) · [`patches/wave1e-ds1214-megacook.patch`](patches/wave1e-ds1214-megacook.patch) · [`patches/wave1f-ds1214-ratchet.patch`](patches/wave1f-ds1214-ratchet.patch) · [`patches/wave1g-dsfront-budget.patch`](patches/wave1g-dsfront-budget.patch) · [`patches/wave2-ds1214-ratchet.patch`](patches/wave2-ds1214-ratchet.patch) · [`patches/wave3-ds1214-ratchet.patch`](patches/wave3-ds1214-ratchet.patch) · [`patches/wave4-ds1214-ratchet.patch`](patches/wave4-ds1214-ratchet.patch) · [`patches/wave5-ds1214-iq-speed.patch`](patches/wave5-ds1214-iq-speed.patch) · [`patches/wave6-dsfront-metrics.patch`](patches/wave6-dsfront-metrics.patch)
 - **Wave 5 Voxel Contact Sheets (`8W` & `104W` MAX SLO `thinking=low` + Tools ON):**
   - ![8-World Wave 5 Voxel Race Contact Sheet (low + tools, 8/8 in 8m38s, 785 pk, 159K tok, 6/8 0-JS-err, 5/8 rich GL) — DeepSeek-V4.1-Flash-1214](assets/voxel-8w-ds1214-w5-low-tools-contact-sheet.png)
   - ![104-World Wave 5 MAX SLO Mega Voxel Contact Sheet (low + tools, 104/104 in 27m55s, 3,069 pk, 2.12M tok, 97/104 0-JS-err, 83/104 rich GL!) — DeepSeek-V4.1-Flash-1214](assets/voxel-104w-ds1214-w5-low-tools-contact-sheet.png)
