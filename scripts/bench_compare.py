@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """End-to-end sequential comparison of the old sibling recipe and this recipe.
 
-The script stops both stacks, starts one recipe at a time on direct loopback
-ports, runs a reproducible quality/performance suite, and saves all outputs,
-logs, HTTP snapshots, and a manifest under a fresh run directory.
+By default it drives Irori: it stops both setups, starts one setup at a time
+through the Irori hub API, runs a reproducible quality/performance suite, and
+saves all outputs, logs, HTTP snapshots, and a manifest under a fresh run
+directory. The hub owns the capture proxy, so both setups can expose the same
+Irori port sequentially.
 
-It deliberately does not use Irori's capture proxy: both recipes are started
-with PORT=<direct-port> so timing is comparable and the two stacks cannot
-share a front-end port. Only one stack can run on the four Sparks at a time.
+A `--manager direct` mode is retained for hosts without Irori; it invokes the
+repositories' start.sh/stop.sh directly on distinct loopback ports. Only one
+stack can run on the four Sparks at a time in either mode.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +33,7 @@ DEFAULT_OLD_DIR = REPO_ROOT.parent / "DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark"
 DEFAULT_NEW_DIR = REPO_ROOT
 DEFAULT_SECTIONS = "ruler,structured,long_degen,thinking,logprobs"
 DEFAULT_DEPTHS = "4096,16384,65536,131072,262144,524288,768000"
+DEFAULT_IRORI_URL = os.environ.get("IRORI_URL", "http://10.0.10.9:3947")
 
 
 class Failure(Exception):
@@ -71,6 +75,53 @@ def port_in_use(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(0.5)
         return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+class IroriClient:
+    """Small unauthenticated client for the Irori hub setup API."""
+
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url.rstrip("/")
+
+    def _request(self, method: str, path: str, timeout: float = 20.0) -> dict:
+        url = self.base_url + path
+        headers = {"Accept": "application/json"}
+        token = os.environ.get("IRORI_TOKEN", "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read().decode("utf-8", "replace")[:500]
+            except Exception:
+                body = str(exc)
+            raise Failure(f"Irori {method} {path} failed: HTTP {exc.code}: {body}")
+        except Exception as exc:
+            raise Failure(f"Irori {method} {path} failed: {exc}")
+
+    def list_setups(self) -> list[dict]:
+        data = self._request("GET", "/api/v1/setups")
+        setups = data.get("setups")
+        if not isinstance(setups, list):
+            raise Failure("Irori returned a malformed setups payload")
+        return setups
+
+    def get_setup(self, setup_id: str) -> dict:
+        data = self._request("GET", f"/api/v1/setups/{urllib.parse.quote(setup_id)}")
+        setup = data.get("setup")
+        if not isinstance(setup, dict):
+            raise Failure(f"Irori returned a malformed setup payload for {setup_id}")
+        return setup
+
+    def start_setup(self, setup_id: str) -> None:
+        self._request("POST", f"/api/v1/setups/{urllib.parse.quote(setup_id)}/start")
+
+    def stop_setup(self, setup_id: str) -> None:
+        self._request("POST", f"/api/v1/setups/{urllib.parse.quote(setup_id)}/stop")
 
 
 def health_ok(recipe: "Recipe") -> bool:
@@ -147,6 +198,14 @@ class Recipe:
         self.base_url = f"{self.root_url}/v1"
         self.start_script = directory / "start.sh"
         self.stop_script = directory / "stop.sh"
+        self.setup_id: str | None = None
+        self.setup_name: str | None = None
+        self.setup: dict | None = None
+
+    def set_port(self, port: int) -> None:
+        self.port = int(port)
+        self.root_url = f"http://127.0.0.1:{self.port}"
+        self.base_url = f"{self.root_url}/v1"
 
 
 class Runner:
@@ -154,6 +213,7 @@ class Runner:
         self.args = args
         self.run_dir = run_dir
         self.recipes = recipes
+        self.irori = IroriClient(args.irori_url) if args.manager == "irori" else None
         self.manifest_path = run_dir / "manifest.json"
         self.manifest: dict = {
             "created_at": utc_now(),
@@ -162,6 +222,8 @@ class Runner:
             "targets": args.targets,
             "model": args.model,
             "config": {
+                "manager": args.manager,
+                "irori_url": args.irori_url if args.manager == "irori" else None,
                 "sections": args.sections,
                 "prefill_depths": args.depths,
                 "edit_thinking": args.edit_thinking,
@@ -183,6 +245,8 @@ class Runner:
                     "base_url": recipe.base_url,
                     "key_file": str(recipe.key_file),
                     "fleet": str(recipe.fleet),
+                    "setup_id": recipe.setup_id,
+                    "setup_name": recipe.setup_name,
                     "git_head": git_head(recipe.directory),
                 }
                 for label, recipe in recipes.items()
@@ -212,6 +276,138 @@ class Runner:
         self.manifest["failures"].append(entry)
         self.save_manifest()
         print(f"[{recipe}] FAIL: {step}: {message}", flush=True)
+
+    def add_action_step(
+        self,
+        recipe_label: str,
+        step: str,
+        detail: str,
+        started: float,
+        returncode: int = 0,
+    ) -> None:
+        self.manifest["steps"].append(
+            {
+                "target": recipe_label,
+                "step": step,
+                "action": detail,
+                "returncode": returncode,
+                "duration_s": round(time.monotonic() - started, 3),
+            }
+        )
+        self.save_manifest()
+
+    def update_recipe_from_setup(self, recipe: Recipe, setup: dict) -> None:
+        recipe.setup = setup
+        if setup.get("id"):
+            recipe.setup_id = str(setup["id"])
+        if setup.get("name"):
+            recipe.setup_name = str(setup["name"])
+        if setup.get("port"):
+            recipe.set_port(int(setup["port"]))
+
+    def stop_irori_recipe(self, recipe: Recipe) -> None:
+        if self.irori is None or recipe.setup_id is None:
+            raise Failure(f"{recipe.label}: Irori setup was not resolved")
+        setup = self.irori.get_setup(recipe.setup_id)
+        self.update_recipe_from_setup(recipe, setup)
+        status = setup.get("status")
+        if status in ("stopped", "failed"):
+            print(f"[{recipe.label}] Irori stop: already {status}", flush=True)
+            return
+        started = time.monotonic()
+        print(
+            f"[{recipe.label}] Irori stop: {recipe.setup_name} ({recipe.setup_id}) status={status}",
+            flush=True,
+        )
+        if status in ("running", "starting"):
+            self.irori.stop_setup(recipe.setup_id)
+        deadline = time.monotonic() + self.args.stop_timeout
+        last = None
+        while time.monotonic() < deadline:
+            setup = self.irori.get_setup(recipe.setup_id)
+            self.update_recipe_from_setup(recipe, setup)
+            status = setup.get("status")
+            health = setup.get("health")
+            if (status, health) != last:
+                print(
+                    f"[{recipe.label}] Irori stop: status={status} health={health}",
+                    flush=True,
+                )
+                last = (status, health)
+            if status == "stopped":
+                self.add_action_step(
+                    recipe.label,
+                    "stop",
+                    f"POST {self.args.irori_url}/api/v1/setups/{recipe.setup_id}/stop",
+                    started,
+                )
+                return
+            if status == "failed":
+                raise Failure(
+                    f"{recipe.label} Irori stop failed: {setup.get('lastError') or 'unknown error'}"
+                )
+            time.sleep(2)
+        raise Failure(
+            f"{recipe.label} Irori stop timed out after {self.args.stop_timeout}s "
+            f"(last status={status}, health={setup.get('health')})"
+        )
+
+    def start_irori_recipe(self, recipe: Recipe) -> None:
+        if self.irori is None or recipe.setup_id is None:
+            raise Failure(f"{recipe.label}: Irori setup was not resolved")
+        setup = self.irori.get_setup(recipe.setup_id)
+        self.update_recipe_from_setup(recipe, setup)
+        status = setup.get("status")
+        if status in ("running", "starting", "stopping"):
+            raise Failure(
+                f"{recipe.label} Irori setup is already {status}; refusing to double-start"
+            )
+        started = time.monotonic()
+        print(
+            f"[{recipe.label}] Irori start: {recipe.setup_name} ({recipe.setup_id}) "
+            f"port={recipe.port}",
+            flush=True,
+        )
+        self.irori.start_setup(recipe.setup_id)
+        deadline = time.monotonic() + self.args.start_timeout
+        last = None
+        while time.monotonic() < deadline:
+            setup = self.irori.get_setup(recipe.setup_id)
+            self.update_recipe_from_setup(recipe, setup)
+            status = setup.get("status")
+            health = setup.get("health")
+            if (status, health) != last:
+                print(
+                    f"[{recipe.label}] Irori start: status={status} health={health}",
+                    flush=True,
+                )
+                last = (status, health)
+            if status == "running" and health == "healthy":
+                if not wait_healthy(recipe, timeout=15.0):
+                    raise Failure(
+                        f"{recipe.label} Irori reports healthy but {recipe.root_url}/health is not 200"
+                    )
+                self.add_action_step(
+                    recipe.label,
+                    "start",
+                    f"POST {self.args.irori_url}/api/v1/setups/{recipe.setup_id}/start",
+                    started,
+                )
+                return
+            if status == "failed":
+                raise Failure(
+                    f"{recipe.label} Irori start failed: {setup.get('lastError') or 'unknown error'}"
+                )
+            if health in ("foreign", "timeout"):
+                raise Failure(
+                    f"{recipe.label} Irori start failed: health={health}: "
+                    f"{setup.get('lastError') or 'no error detail'}"
+                )
+            time.sleep(2)
+        raise Failure(
+            f"{recipe.label} Irori start timed out after {self.args.start_timeout}s "
+            f"(last status={status}, health={setup.get('health')})"
+        )
 
     def run_command(
         self,
@@ -278,6 +474,9 @@ class Runner:
         )
 
     def stop_recipe(self, recipe: Recipe) -> None:
+        if self.args.manager == "irori":
+            self.stop_irori_recipe(recipe)
+            return
         if not health_ok(recipe) and not port_in_use(recipe.port):
             print(f"[{recipe.label}] stop: not running", flush=True)
             return
@@ -309,6 +508,9 @@ class Runner:
             self.stop_recipe(self.recipes[label])
 
     def start_recipe(self, recipe: Recipe) -> None:
+        if self.args.manager == "irori":
+            self.start_irori_recipe(recipe)
+            return
         if health_ok(recipe) or port_in_use(recipe.port):
             raise Failure(
                 f"{recipe.label} is already listening on {recipe.root_url}; refusing to double-start"
@@ -584,6 +786,61 @@ def build_recipes(args: argparse.Namespace) -> dict[str, Recipe]:
     return {"old": old, "new": new}
 
 
+def resolve_irori_setups(args: argparse.Namespace, recipes: dict[str, Recipe]) -> None:
+    client = IroriClient(args.irori_url)
+    setups = client.list_setups()
+    for label, selector in (("old", args.old_setup), ("new", args.new_setup)):
+        recipe = recipes[label]
+        if selector:
+            matches = [
+                setup
+                for setup in setups
+                if selector in (setup.get("id"), setup.get("name"))
+            ]
+            criterion = f"selector {selector!r}"
+        else:
+            target = (recipe.directory / "start.sh").resolve()
+            matches = []
+            for setup in setups:
+                script_start = setup.get("scriptStart")
+                if not isinstance(script_start, str):
+                    continue
+                try:
+                    if Path(script_start).expanduser().resolve() == target:
+                        matches.append(setup)
+                except OSError:
+                    continue
+            criterion = f"scriptStart={target}"
+        if len(matches) != 1:
+            available = ", ".join(
+                f"{setup.get('name')} [{setup.get('id')}]" for setup in setups
+            )
+            raise Failure(
+                f"could not uniquely resolve Irori setup for {label} ({criterion}); "
+                f"available: {available or '<none>'}"
+            )
+        setup = matches[0]
+        setup_id = setup.get("id")
+        port = setup.get("port")
+        if not setup_id or not port:
+            raise Failure(f"Irori setup for {label} has no id or port: {setup}")
+        recipe.setup = setup
+        recipe.setup_id = str(setup_id)
+        recipe.setup_name = str(setup.get("name") or setup_id)
+        recipe.set_port(int(port))
+        if setup.get("apiKeySet") is False:
+            print(
+                f"[{label}] WARNING: Irori setup '{recipe.setup_name}' has apiKeySet=false; "
+                "set its bearer token in Irori if Irori's own probe/benchmarks need auth",
+                flush=True,
+            )
+        print(
+            f"[{label}] Irori setup: {recipe.setup_name} ({recipe.setup_id}) "
+            f"port={recipe.port} status={setup.get('status')}",
+            flush=True,
+        )
+
+
 def validate(args: argparse.Namespace, recipes: dict[str, Recipe]) -> None:
     targets = args.targets
     for label in targets:
@@ -601,7 +858,7 @@ def validate(args: argparse.Namespace, recipes: dict[str, Recipe]) -> None:
                 f"new fleet missing: {recipe.fleet} "
                 "(use --new-fleet or prepare ~/ds1214/fleet.conf)"
             )
-        if args.old_port == args.new_port:
+        if args.manager == "direct" and args.old_port == args.new_port:
             raise Failure("old and new ports must differ")
     bench_dir = recipes["old"].directory / "bench"
     if not (bench_dir / "full_bench.py").is_file():
@@ -619,12 +876,25 @@ def validate(args: argparse.Namespace, recipes: dict[str, Recipe]) -> None:
 
 def dry_run(args: argparse.Namespace, recipes: dict[str, Recipe], run_dir: Path) -> int:
     print(f"DRY RUN: results would be saved under {run_dir}")
+    print(f"Manager: {args.manager}")
     print(f"Targets: {', '.join(args.targets)}")
     for label in ("old", "new"):
         recipe = recipes[label]
         print(f"[{label}] dir={recipe.directory} port={recipe.port} base={recipe.base_url}")
-        print(f"[{label}] stop: bash {recipe.stop_script}")
-        print(f"[{label}] start: PORT={recipe.port} bash {recipe.start_script}")
+        if args.manager == "irori":
+            print(
+                f"[{label}] Irori setup: {recipe.setup_name} ({recipe.setup_id}) "
+                f"@{args.irori_url}"
+            )
+            print(
+                f"[{label}] stop: POST {args.irori_url}/api/v1/setups/{recipe.setup_id}/stop"
+            )
+            print(
+                f"[{label}] start: POST {args.irori_url}/api/v1/setups/{recipe.setup_id}/start"
+            )
+        else:
+            print(f"[{label}] stop: bash {recipe.stop_script}")
+            print(f"[{label}] start: PORT={recipe.port} bash {recipe.start_script}")
     for label in args.targets:
         out_dir = run_dir / label
         print(f"[{label}] results: {out_dir}")
@@ -650,6 +920,15 @@ def parse_args() -> argparse.Namespace:
         description="Stop/start old and new 1214 recipes sequentially and run the comparison suite.",
     )
     parser.add_argument("--recipe", choices=("both", "old", "new"), default="both")
+    parser.add_argument(
+        "--manager",
+        choices=("irori", "direct"),
+        default="irori",
+        help="Service lifecycle manager (default: irori; direct bypasses Irori)",
+    )
+    parser.add_argument("--irori-url", default=DEFAULT_IRORI_URL)
+    parser.add_argument("--old-setup", default="", help="Irori setup name or id (default: match old start.sh)")
+    parser.add_argument("--new-setup", default="", help="Irori setup name or id (default: match new start.sh)")
     parser.add_argument("--old-dir", default=str(DEFAULT_OLD_DIR))
     parser.add_argument("--new-dir", default=str(DEFAULT_NEW_DIR))
     parser.add_argument("--old-fleet", default="")
@@ -693,6 +972,8 @@ def main() -> int:
     args = parse_args()
     recipes = build_recipes(args)
     try:
+        if args.manager == "irori":
+            resolve_irori_setups(args, recipes)
         validate(args, recipes)
     except Failure as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -265,7 +265,7 @@ bash ~/ds1214-recipe/stop.sh
 
 ### Compare Old Sibling vs This Recipe End-to-End
 
-`scripts/bench_compare.py` stops both stacks, starts one recipe at a time on direct loopback ports, runs the comparison suite, and saves every log, JSON receipt, HTTP snapshot, and manifest under a fresh run directory.
+`scripts/bench_compare.py` drives **Irori by default**: it stops both setups, starts one setup at a time through the Irori hub API, runs the comparison suite, and saves every log, JSON receipt, HTTP snapshot, and manifest under a fresh run directory. It discovers the old/new setups by matching each setup's `scriptStart` to the sibling/recipe `start.sh`, and talks to them through Irori's capture proxy (currently port `8082`) sequentially.
 
 ```bash
 # Preview the plan without stopping/starting anything
@@ -290,7 +290,14 @@ Default suite:
 - `prefill_sweep.py`: cold/warm prefill depths `4K..768K`.
 - Optional `--include-torture`: Phase A concurrency/stability at `c=2,5,10`.
 
-Results default to `~/bench-compare/<run-name>/` with `manifest.json` and `old/` / `new/` subdirectories. The runner uses direct loopback ports (`old: 40029`, `new: 8888`) and the repositories' own `start.sh` / `stop.sh` (not Irori's capture proxy); stop any Irori-managed setup before starting it or manage the switch through Irori instead. Both stacks share the same four ranks, so only one may run at a time.
+Results default to `~/bench-compare/<run-name>/` with `manifest.json` and `old/` / `new/` subdirectories.
+
+Irori options:
+- `--irori-url http://10.0.10.9:3947` (or `IRORI_URL=...`) selects the hub; override it if your hub is elsewhere.
+- `--old-setup NAME|ID` and `--new-setup NAME|ID` override automatic `scriptStart` discovery.
+- `--manager direct` falls back to the repositories' `start.sh` / `stop.sh` on distinct loopback ports (`40029` / `8888`) if Irori is unavailable.
+
+The current `DeepSeek-4.1-Flash-1214-V3` Irori setup has `apiKeySet=false`; set its bearer token in Irori if Irori's own probe/benchmarks need authentication. The benchmark runner itself uses `~/.ds1214_token` / sibling key files for client requests. Both stacks share the same four ranks, so only one setup may run at a time.
 
 ---
 
